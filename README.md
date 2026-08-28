@@ -38,12 +38,6 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     Windows PowerShell:
 
     ```powershell
-    Copy-Item .\settings.toml.template .\settings.toml
-    ```
-
-    Linux:
-
-    ```bash
     cp settings.toml.template settings.toml
     ```
 
