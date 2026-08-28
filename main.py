@@ -320,6 +320,31 @@ def build_influx_record(sample: HiCubeNeoSample) -> dict[str, Any]:
     }
 
 
+def _format_snapshot_log(sample: HiCubeNeoSample) -> str:
+    """Format representative station values for one concise operator log."""
+
+    def display(value: float | str | None, unit: str = "") -> str:
+        if value is None:
+            return "unavailable"
+        text = f"{value:.6g}" if isinstance(value, float) else str(value)
+        return f"{text} {unit}" if unit else text
+
+    pressure_torr = (
+        None
+        if sample.g1_pressure_mbar is None
+        else sample.g1_pressure_mbar * MBAR_TO_TORR
+    )
+    return ", ".join(
+        (
+            f"G1 Pressure={display(pressure_torr, 'Torr')}",
+            f"P1 Speed={display(sample.p1_actual_speed_hz, 'Hz')}",
+            f"P1 Error Code={display(sample.p1_error_code)}",
+            f"P2 Speed={display(sample.p2_actual_speed_hz, 'Hz')}",
+            f"P2 Error Code={display(sample.p2_error_code)}",
+        )
+    )
+
+
 class InfluxDBWriter:
     """Own a synchronous InfluxDB client and confirm each completed write.
 
@@ -433,7 +458,10 @@ class SnapshotCollector:
         record = build_influx_record(sample)
         uploaded = self.writer.write(record)
         if uploaded:
-            log(f"Iteration {iteration}: uploaded one snapshot")
+            log(
+                f"Iteration {iteration}: uploaded one snapshot: "
+                f"{_format_snapshot_log(sample)}"
+            )
         else:
             log(f"Iteration {iteration}: dry-run record, not uploaded: {record!r}")
         return record

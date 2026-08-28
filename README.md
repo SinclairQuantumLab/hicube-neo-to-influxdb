@@ -77,9 +77,14 @@ counter.
 
 Stop a foreground process with `Ctrl+C`. The relay closes its OPC UA and
 InfluxDB clients during normal shutdown and signal handling. Supervisor owns the
-continuous-process stdout and stderr logs.
+continuous-process stdout and stderr logs. After each successful upload, stdout
+shows G1 pressure plus the P1/P2 speeds and error codes.
 
 ## Data written to InfluxDB
+
+PVViewer uses `P1` for the HiPace turbo-pump channel and its integrated TC 80
+drive, `P2` for the separate MVP 030 pump, and `G1` for the PKR 2x1 (CC)
+pressure-gauge channel.
 
 Each successful batch read becomes one point with this fixed schema:
 

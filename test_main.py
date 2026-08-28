@@ -529,6 +529,23 @@ def test_source_failure_gets_one_reconnect_and_retry() -> None:
     assert len(writer.records) == 1
 
 
+def test_uploaded_snapshot_log_includes_representative_values(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Show key station readings after a synchronous upload succeeds."""
+
+    collector = SnapshotCollector(app_settings(), FakeClient([sample()]), FakeWriter())
+
+    collector.poll_once(7)
+
+    output = capsys.readouterr().out
+    assert (
+        "Iteration 7: uploaded one snapshot: "
+        "G1 Pressure=9.00074e-07 Torr, P1 Speed=1000 Hz, "
+        "P1 Error Code=000000, P2 Speed=30 Hz, P2 Error Code=000000"
+    ) in output
+
+
 def test_cleanup_failure_does_not_skip_the_source_retry() -> None:
     """Continue the one replacement attempt after failed source cleanup."""
 
