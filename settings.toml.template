@@ -1,6 +1,9 @@
-# Copy this file to ignored settings.toml and replace the ip address
-# (and optionally port number if the port is not the default value: 4840)
+# HiCube Neo IP address. Do not include the opc.tcp:// scheme.
+# Add :PORT only for a nondefault port, e.g. "192.168.1.20:3020".
+ip_address = "<IP_ADDRESS>[:<PORT_NUM>]" # e.g. "192.168.1.20"
 
-ip_address = "<IP_ADDRESS>[:<PORT#>]" # e.g., "192.168.1.20", "192.168.1.35:3020"
+# Seconds between polling-cycle start times.
 interval_s = 1
+
+# OPC UA connection and request timeout in seconds.
 timeout_s = 1

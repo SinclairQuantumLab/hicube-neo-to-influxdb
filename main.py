@@ -31,8 +31,9 @@ from hicube_neo_client import OPC_UA_PORT, HiCubeNeoClient, HiCubeNeoSample
 DEFAULT_SETTINGS_PATH = Path("settings.toml")
 PROJECT_ROOT = Path(__file__).resolve().parent
 AUTH_PATH = PROJECT_ROOT / "imaq-secret" / "auth.toml"
-MEASUREMENT = "HiCubeNeo"
+MEASUREMENT = "pfeiffer_hicube_neo"
 EXCEPTION_THRESHOLD = 3
+MBAR_TO_TORR = 760.0 / 1013.25
 
 INFLUX_FIELDS = (
     ("p1_error_code", "P1 Error Code"),
@@ -53,7 +54,6 @@ INFLUX_FIELDS = (
     ("p2_drive_voltage_v", "P2 Drive Voltage[V]"),
     ("p2_drive_power_w", "P2 Drive Power[W]"),
     ("p2_pump_temperature_deg_c", "P2 Pump Temperature[degC]"),
-    ("g1_pressure_mbar", "G1 Pressure[mbar]"),
 )
 
 
@@ -286,7 +286,11 @@ def load_influx_config(path: str | Path) -> InfluxConfig:
 
 
 def build_influx_record(sample: HiCubeNeoSample) -> dict[str, Any]:
-    """Map one normalized sample to the fixed station-wide InfluxDB contract."""
+    """Map one normalized sample to the fixed station-wide InfluxDB contract.
+
+    PVViewer supplies G1 pressure in mbar. The InfluxDB boundary converts that
+    source value to Torr so the stored number matches the field's unit suffix.
+    """
 
     if sample.observed_at.utcoffset() is None:
         raise ValueError("sample.observed_at must be timezone-aware")
@@ -295,6 +299,8 @@ def build_influx_record(sample: HiCubeNeoSample) -> dict[str, Any]:
         for attribute, influx_name in INFLUX_FIELDS
         if (value := getattr(sample, attribute)) is not None
     }
+    if sample.g1_pressure_mbar is not None:
+        fields["G1 Pressure[Torr]"] = sample.g1_pressure_mbar * MBAR_TO_TORR
     if not fields:
         raise EmptySampleError("sample contains no writable fields")
     return {

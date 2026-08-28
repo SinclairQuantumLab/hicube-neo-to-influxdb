@@ -1,62 +1,23 @@
 # hicube-neo-to-influxdb
 
-Read the current state of one Pfeiffer HiCube Neo through its PVViewer OPC UA
-server and send each station-wide snapshot to InfluxDB for Grafana. One process
-monitors one HiCube Neo and writes one point per polling cycle.
-
-The connection to the pumping station is read-only. This app reads OPC UA Value
-attributes but never writes a Value or calls a Method. It supports the verified
-HiCube Neo `P1_*`, `P2_*`, and `G1_pressure` nodes described in this manual; it
-is not a generic client for other Pfeiffer or PVViewer products.
+Read the current state of a Pfeiffer HiCube Neo pumping station through the read-only access to its PVViewer OPC UA server and relay the status to InfluxDB.
 
 ## Requirements
 
-- A powered HiCube Neo with its PVViewer OPC UA server enabled
-- A computer that can reach the HiCube Neo on its OPC UA TCP port (4840 by
-  default)
-- Python 3.11 or newer, Git, and [`uv`](https://docs.astral.sh/uv/)
-- This repository checkout
-- Access to the private `imaq-secret` repository for InfluxDB uploads; it is not
-  needed for discovery or dry-run
+- A powered HiCube Neo with its PVViewer OPC UA server enabled and reachable.
 
-The current checkout has no parent Git remote, so there is not yet a verified
-clone URL to publish here. Place the checkout at the standard lab location,
-`$HOME/Projects/hicube-neo-to-influxdb`, or adjust the Supervisor templates if
-another location is used.
-
-The verified device accepts an anonymous OPC UA connection without message
-security at `opc.tcp://IP_ADDRESS:4840`. A different TCP port can be selected in
-`settings.toml`. Signed or encrypted endpoints are not currently supported by
-this app.
 
 ## Quick start
 
-From the repository root, create the locked Python environment and a local
-settings file.
-
-Windows PowerShell:
+From the repository root, create the locked Python environment and a `settings.toml` file from the ``settings.toml.template` template file:
 
 ```powershell
-uv sync --locked
-Copy-Item .\settings.toml.template .\settings.toml
-```
-
-Linux:
-
-```bash
-uv sync --locked
-cp settings.toml.template settings.toml
+uv sync
+cp .\settings.toml.template .\settings.toml
 ```
 
 Edit `settings.toml` and replace the documentation-only address with the
-HiCube Neo's IP address. Do not include `opc.tcp://`. Append `:PORT` only when
-the device does not use the default port 4840.
-
-```toml
-ip_address = "192.0.2.1"
-interval_s = 1
-timeout_s = 1
-```
+HiCube Neo's IP address. Do not include `opc.tcp://`. Append `:PORT` if the device does not use the default port 4840.
 
 Read one real snapshot without loading credentials or uploading anything:
 
@@ -380,3 +341,8 @@ The following have not been validated for this project: signed or encrypted OPC
 UA, Supervisor installation or restart behavior, and a broader subnet scan.
 Treat those as pending operational checks, not as capabilities proven by the
 current live evidence.
+
+
+## Developer's note
+- The verified device accepts an anonymous OPC UA connection without message security. 
+Signed or encrypted endpoints are not currently supported by this app.

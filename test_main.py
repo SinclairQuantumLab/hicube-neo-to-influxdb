@@ -3,6 +3,7 @@
 import argparse
 import inspect
 import threading
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,7 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
     record = build_influx_record(sample())
 
     assert record == {
-        "measurement": "HiCubeNeo",
+        "measurement": "pfeiffer_hicube_neo",
         "tags": {"source": "HiCube Neo", "Serial number": "SN123456"},
         "fields": {
             "P1 Error Code": "000000",
@@ -106,10 +107,19 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
             "P2 Drive Voltage[V]": 23.9,
             "P2 Drive Power[W]": 15.0,
             "P2 Pump Temperature[degC]": 37.0,
-            "G1 Pressure[mbar]": 1.2e-6,
+            "G1 Pressure[Torr]": pytest.approx(9.000740192450035e-7),
         },
         "time": sample().observed_at,
     }
+
+
+def test_build_influx_record_converts_mbar_to_torr() -> None:
+    """Convert the verified PVViewer mbar value before naming it as Torr."""
+
+    fields = build_influx_record(sample(g1_pressure_mbar=1.0))["fields"]
+
+    assert fields["G1 Pressure[Torr]"] == pytest.approx(760.0 / 1013.25)
+    assert "G1 Pressure[mbar]" not in fields
 
 
 def test_build_influx_record_omits_missing_optional_fields() -> None:
@@ -160,6 +170,19 @@ timeout_s = 10
         interval_s=30,
         timeout_s=10,
     )
+
+
+def test_settings_template_is_valid_toml() -> None:
+    """Keep the tracked three-setting example syntactically copyable."""
+
+    with Path("settings.toml.template").open("rb") as file:
+        values = tomllib.load(file)
+
+    assert values == {
+        "ip_address": "<IP_ADDRESS>[:<PORT_NUM>]",
+        "interval_s": 1,
+        "timeout_s": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -336,7 +359,7 @@ def test_influx_writer_passes_record_options_and_closes(monkeypatch: Any) -> Non
         bucket="bucket",
     )
     writer = InfluxDBWriter(config)
-    record = {"measurement": "HiCubeNeo", "fields": {"value": 1.0}}
+    record = {"measurement": "pfeiffer_hicube_neo", "fields": {"value": 1.0}}
 
     assert writer.write(record) is True
     writer.close()
@@ -442,7 +465,7 @@ def test_source_failure_gets_one_reconnect_and_retry() -> None:
 
     record = collector.poll_once(1)
 
-    assert record["measurement"] == "HiCubeNeo"
+    assert record["measurement"] == "pfeiffer_hicube_neo"
     assert client.connect_calls == 2
     assert client.close_calls == 1
     assert client.read_calls == 2

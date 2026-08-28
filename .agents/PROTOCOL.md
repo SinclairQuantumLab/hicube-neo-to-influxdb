@@ -153,6 +153,11 @@ have mixed SourceTimestamps and unchanged Values may retain old timestamps.
 The source/server timestamps remain available to the quality boundary but are
 not misrepresented as one station timestamp.
 
+PVViewer supplies `G1_pressure` in mbar, so the normalized source attribute
+remains `g1_pressure_mbar`. At the InfluxDB boundary, `main.py` converts the
+value with `1 mbar = 760 / 1013.25 Torr` and writes the exact field name
+`G1 Pressure[Torr]`.
+
 The uncharacterized `P1_STATUS` and `P2_STATUS` Values and the writable
 P1C1 fan-on configuration are not part of the schema. Runtime does not use
 Methods, writes, fuzzy browsing, hard-coded namespace indexes, or asyncua's

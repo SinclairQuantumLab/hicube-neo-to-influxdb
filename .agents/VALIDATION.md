@@ -282,5 +282,115 @@ Still not validated as of 2026-08-28:
   `supervisorctl.exe` launcher exists under the user-local bin directory, but
   `uv tool list` reports no installed tools, so it is not treated as a working
   Supervisor installation. Supervisor was not enabled against the live project.
-  Both supplied templates intentionally keep `autostart=false` pending separate
-  activation approval.
+  Both supplied Supervisor configurations intentionally keep `autostart=false`
+  pending separate activation approval.
+
+## 2026-08-28 README and deployment-file reconciliation
+
+The canonical `to-influxdb-development` skill was current at commit `5dad1cd`.
+Its comparison procedure was applied to all nine public Sinclair relays returned
+by the current GitHub inventory: DATAQ, IQAir, Koheron CTL, LFI3751, multivisor,
+NUT, Pico TC-08, SensorPush, and ULE ion pump. Their README files, top-level
+layouts, project metadata, settings, Supervisor artifacts, applicable
+`AGENTS.md` files, and Git/README histories were checked. All nine use a numbered
+installation or setup sequence; the fuller small-relay manuals place usage in a
+separate section, and most mention Supervisor only as a short optional setup
+step. IQAir is the detailed Supervisor outlier. NUT and Pico remain appropriately
+long because they document substantial host or native-driver setup.
+
+The HiCube README now follows the simpler family shape:
+
+- one short introduction and requirements section;
+- a numbered installation sequence containing settings copy, optional discovery,
+  and one short optional Supervisor registration step;
+- an early, separate `Usage` section for dry-run, one authorized upload, and
+  continuous operation;
+- the fixed Grafana-visible schema and concise operational notes; and
+- no duplicate quick start, configuration table, full Supervisor installation
+  manual, or developer section.
+
+The three settings are documented beside their values in
+`settings.toml.template`. `supervisor/linux.conf.template` and
+`supervisor/windows.conf.template` were renamed to ready-to-copy
+`supervisor/hicube-neo-to-influxdb.linux.conf` and
+`supervisor/hicube-neo-to-influxdb.windows.conf`; neither contains a deployer
+placeholder, and both names match Supervisor's `conf.d/*.conf` include pattern.
+Both retain `autostart=false`. `Startup_bash` was renamed to `Startup.sh`, and
+the Linux configuration uses that filename. The wrappers still execute the
+prepared `.venv` interpreter without dependency resolution.
+
+`git submodule update --init --recursive` remains the documented recovery
+command for an existing nonrecursive checkout. A read-only check confirmed that
+`https://github.com/SinclairQuantumLab/hicube-neo-to-influxdb.git` is not hosted
+and the local parent has no remote, so a runnable primary
+`git clone --recurse-submodules ...` command remains blocked rather than being
+documented with a placeholder or nonexistent URL.
+
+Current offline checks after the documentation and packaging changes:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **53 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- Both Supervisor files loaded with `RawConfigParser` as the expected
+  `[program:hicube-neo-to-influxdb]` section and resolved to the platform's
+  existing startup wrapper.
+- `main.py --help` and `query_device.py --help` exited 0; the documented
+  discovery positional argument and relay flags match the CLIs.
+- Git for Windows Bash `-n Startup.sh`: exited 0.
+- `git diff --check`: passed.
+- Static search found no current `Startup_bash`, `.conf.template`, or deployer
+  placeholder in README or `supervisor/`.
+
+The strict skill audit exits 1 on classified heuristic mismatches. It expects a
+configurable reconnect delay, `.conf.template` naming, literal quick-start and
+configuration/deployment headings, and a hosted recursive-clone URL. This relay
+intentionally has immediate retry, ready-to-copy `.conf` files, and a concise
+numbered Installation plus Usage flow at the user's direction; the clone URL is
+externally blocked as noted above. Its structural, interface, schema, lifecycle,
+CLI, Python documentation, and typing checks otherwise pass.
+
+No live device read, InfluxDB upload, or Supervisor installation/activation was
+performed for this documentation and packaging change.
+
+## 2026-08-28 user-edit review and Torr schema migration
+
+The user's current worktree changes were reviewed before further edits.
+
+- `MEASUREMENT = "pfeiffer_hicube_neo"` was an intentional schema change but
+  initially left two characterization tests and the README on `HiCubeNeo`.
+- `interval_s = 1s` made `settings.toml.template` invalid TOML; the tracked
+  value is now the numeric `1`, and a regression test parses the complete
+  template and checks its three values.
+- The proposed Supervisor names ended in `.conf.linux` and `.conf.windows`,
+  which do not match the current Supervisor `conf.d/*.conf` include pattern.
+  Moving the platform marker before the final extension preserves the user's
+  descriptive filenames while making them directly loadable.
+
+The device-facing contract remains unchanged: PVViewer `G1_pressure` is read
+and normalized as `g1_pressure_mbar`. At the InfluxDB boundary, `main.py` now
+converts it with `760 / 1013.25` and writes `G1 Pressure[Torr]`. Together with
+the user's measurement edit, the current Grafana-visible schema is therefore
+measurement `pfeiffer_hicube_neo` and pressure field `G1 Pressure[Torr]`.
+Historical points under `HiCubeNeo` and `G1 Pressure[mbar]` are not renamed or
+rewritten.
+
+Current offline validation:
+
+- The pre-reconciliation suite reported **2 failed, 51 passed**, both failures
+  caused by the changed measurement and the old test expectation.
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **55 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- `settings.toml.template` parsed as valid TOML with exactly `ip_address`,
+  `interval_s`, and `timeout_s`.
+- Both Supervisor files parsed with the expected program section and resolved
+  to the platform's existing startup wrapper.
+- Git for Windows Bash `-n Startup.sh` and `git diff --check` exited 0.
+- The strict skill audit retains its previously classified heuristic warnings
+  for the intentionally absent reconnect delay, ready-to-copy `.conf` naming,
+  concise README headings, and unavailable hosted clone URL. Schema, CLI,
+  lifecycle, documentation, and typing signals pass.
+
+No live HiCube read, new-schema dry-run, InfluxDB upload/query, or Supervisor
+activation was performed for this schema change. A current dry-run is the next
+safe operational check; any upload still requires separate explicit approval.
