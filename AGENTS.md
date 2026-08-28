@@ -2,7 +2,7 @@
 
 ## Goal
 
-Maintain an async snapshot relay from Pfeiffer HiCube Neo to InfluxDB without
+Maintain a synchronous snapshot relay from Pfeiffer HiCube Neo to InfluxDB without
 changing its documented Grafana schema accidentally.
 
 ## Safety and compatibility

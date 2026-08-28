@@ -8,7 +8,6 @@ is the default; use `--port` for another OPC UA port. Run
 from __future__ import annotations
 
 import argparse
-import asyncio
 import ipaddress
 import json
 import sys
@@ -41,10 +40,10 @@ def print_result(
             print(f"  Warning: {candidate.error}")
 
 
-async def async_main(args: argparse.Namespace) -> int:
+def run_scan(args: argparse.Namespace) -> int:
     """Run one read-only scan and report whether a HiCube Neo was verified."""
 
-    candidates = await HiCubeNeoClient.discover_devices(
+    candidates = HiCubeNeoClient.discover_devices(
         args.network,
         port=args.port,
         timeout_s=args.timeout_s,
@@ -144,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.concurrency <= 0:
         parser.error("--concurrency must be positive")
     try:
-        return asyncio.run(async_main(args))
+        return run_scan(args)
     except KeyboardInterrupt:
         return 130
 

@@ -1,7 +1,8 @@
-"""Test relay settings, Influx schema, recovery, scheduling, and cleanup offline."""
+"""Test synchronous settings, schema, recovery, scheduling, and cleanup."""
 
 import argparse
-import asyncio
+import inspect
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 import pytest
 from influxdb_client.client.write_api import SYNCHRONOUS
 
-from hicube_neo_client import HiCubeNeoSample
+from hicube_neo_client import HiCubeNeoClient, HiCubeNeoSample
 from main import (
     AppSettings,
     ConfigurationError,
@@ -27,6 +28,8 @@ from main import (
 
 
 def sample(**overrides: Any) -> HiCubeNeoSample:
+    """Build one complete normalized snapshot with optional overrides."""
+
     values: dict[str, Any] = {
         "observed_at": datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
         "serial_number": "SN123456",
@@ -52,6 +55,8 @@ def sample(**overrides: Any) -> HiCubeNeoSample:
 
 
 def app_settings() -> AppSettings:
+    """Return one representative validated settings object."""
+
     return AppSettings(
         ip_address="192.0.2.1",
         opc_ua_port=4840,
@@ -60,7 +65,26 @@ def app_settings() -> AppSettings:
     )
 
 
+def test_runtime_contract_is_synchronous() -> None:
+    """Prevent async callables from returning to the source or relay lifecycle."""
+
+    functions = (
+        HiCubeNeoClient.connect,
+        HiCubeNeoClient.read_sample,
+        HiCubeNeoClient.close,
+        InfluxDBWriter.write,
+        InfluxDBWriter.close,
+        SnapshotCollector.poll_once,
+        SnapshotCollector.run_cycle,
+        SnapshotCollector.run,
+        run_application,
+    )
+    assert all(not inspect.iscoroutinefunction(function) for function in functions)
+
+
 def test_build_influx_record_maps_exact_station_schema() -> None:
+    """Protect the complete Grafana-visible measurement, tags, and fields."""
+
     record = build_influx_record(sample())
 
     assert record == {
@@ -89,6 +113,8 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
 
 
 def test_build_influx_record_omits_missing_optional_fields() -> None:
+    """Omit absent optional source attributes without renaming other fields."""
+
     record = build_influx_record(
         sample(p1_drive_current_a=None, p1_error_code=None),
     )
@@ -99,6 +125,8 @@ def test_build_influx_record_omits_missing_optional_fields() -> None:
 
 
 def test_build_influx_record_rejects_empty_or_naive_sample() -> None:
+    """Reject records without fields and timestamps without timezone context."""
+
     empty = HiCubeNeoSample(
         observed_at=datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
         serial_number="SN123456",
@@ -112,6 +140,8 @@ def test_build_influx_record_rejects_empty_or_naive_sample() -> None:
 
 
 def test_load_settings_accepts_only_deployment_values(tmp_path: Path) -> None:
+    """Load the three-setting contract and apply the default OPC UA port."""
+
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         """
@@ -146,6 +176,8 @@ def test_load_settings_accepts_optional_port(
     expected_address: str,
     expected_port: int,
 ) -> None:
+    """Parse supported IPv4 and IPv6 address/port spellings."""
+
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
@@ -179,6 +211,8 @@ def test_load_settings_rejects_invalid_ip_address(
     ip_value: str,
     message: str,
 ) -> None:
+    """Reject hostnames, malformed IP literals, and invalid port syntax."""
+
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
@@ -207,6 +241,8 @@ def test_load_settings_rejects_invalid_number(
     value: str,
     message: str,
 ) -> None:
+    """Reject nonnumeric or nonpositive interval and timeout values."""
+
     numbers = {"interval_s": "30", "timeout_s": "10"}
     numbers[key] = value
     settings_path = tmp_path / "settings.toml"
@@ -226,6 +262,8 @@ timeout_s = {numbers['timeout_s']}
 def test_load_influx_config_separates_client_options_and_bucket(
     tmp_path: Path,
 ) -> None:
+    """Keep the bucket out of client construction while retaining extra options."""
+
     auth_path = tmp_path / "auth.toml"
     auth_path.write_text(
         """
@@ -254,61 +292,86 @@ timeout = 15000
 
 
 def test_influx_writer_passes_record_options_and_closes(monkeypatch: Any) -> None:
+    """Use the SDK synchronous write API directly and close its owner."""
+
     state: dict[str, Any] = {}
 
     class FakeWriteApi:
+        """Capture one synchronous SDK write."""
+
         def write(self, **kwargs: Any) -> None:
+            """Record the exact write arguments."""
+
             state["write"] = kwargs
 
     class FakeInfluxClient:
+        """Capture construction, synchronous API selection, and cleanup.
+
+        The fake records SDK-facing arguments in shared test state and returns
+        a local write API. It never reads credentials from disk, opens a
+        network connection, or sends an InfluxDB request.
+        """
+
         def __init__(self, **kwargs: Any) -> None:
+            """Record client options without network access."""
+
             state["client_options"] = kwargs
 
         def write_api(self, *, write_options: Any) -> FakeWriteApi:
+            """Return a fake API after recording synchronous mode."""
+
             state["write_options"] = write_options
             return FakeWriteApi()
 
         def close(self) -> None:
+            """Record client cleanup."""
+
             state["closed"] = True
 
     monkeypatch.setattr("main.influxdb_client.InfluxDBClient", FakeInfluxClient)
 
-    async def run() -> None:
-        config = InfluxConfig(
-            client_options={"url": "https://example.invalid", "token": "token"},
-            org="org",
-            bucket="bucket",
-        )
-        writer = InfluxDBWriter(config)
-        record = {"measurement": "HiCubeNeo", "fields": {"value": 1.0}}
+    config = InfluxConfig(
+        client_options={"url": "https://example.invalid", "token": "token"},
+        org="org",
+        bucket="bucket",
+    )
+    writer = InfluxDBWriter(config)
+    record = {"measurement": "HiCubeNeo", "fields": {"value": 1.0}}
 
-        assert await writer.write(record) is True
-        await writer.close()
+    assert writer.write(record) is True
+    writer.close()
 
-        assert state == {
-            "client_options": {
-                "url": "https://example.invalid",
-                "token": "token",
-            },
-            "write_options": SYNCHRONOUS,
-            "write": {
-                "bucket": "bucket",
-                "org": "org",
-                "record": record,
-            },
-            "closed": True,
-        }
-
-    asyncio.run(run())
+    assert state == {
+        "client_options": {
+            "url": "https://example.invalid",
+            "token": "token",
+        },
+        "write_options": SYNCHRONOUS,
+        "write": {
+            "bucket": "bucket",
+            "org": "org",
+            "record": record,
+        },
+        "closed": True,
+    }
 
 
 class FakeClient:
+    """Provide deterministic synchronous source reads and lifecycle counts.
+
+    Ordered entries model successful samples or transport failures. Connection
+    state and call counters let recovery tests distinguish the first attempt,
+    immediate replacement connection, retry, and final cleanup.
+    """
+
     def __init__(
         self,
         reads: list[HiCubeNeoSample | Exception],
         *,
         close_errors: list[Exception] | None = None,
     ) -> None:
+        """Configure ordered read results and optional cleanup errors."""
+
         self.reads = reads
         self.close_errors = close_errors or []
         self.connect_calls = 0
@@ -316,18 +379,24 @@ class FakeClient:
         self.read_calls = 0
         self.is_connected = False
 
-    async def connect(self) -> None:
+    def connect(self) -> None:
+        """Record connection and mark the fake source available."""
+
         self.connect_calls += 1
         self.is_connected = True
 
-    async def read_sample(self) -> HiCubeNeoSample:
+    def read_sample(self) -> HiCubeNeoSample:
+        """Return or raise the next configured read result."""
+
         self.read_calls += 1
         result = self.reads.pop(0)
         if isinstance(result, Exception):
             raise result
         return result
 
-    async def close(self) -> None:
+    def close(self) -> None:
+        """Record cleanup, clear connection state, and raise when configured."""
+
         self.close_calls += 1
         self.is_connected = False
         if self.close_errors:
@@ -335,219 +404,249 @@ class FakeClient:
 
 
 class FakeWriter:
+    """Capture synchronous records and optional write failures.
+
+    The configurable Boolean result distinguishes upload from dry-run behavior,
+    while a persistent exception models an unresolved InfluxDB failure. Cleanup
+    calls are counted independently from writes for lifecycle assertions.
+    """
+
     def __init__(self, *, result: bool = True, error: Exception | None = None) -> None:
+        """Configure upload reporting or one persistent write error."""
+
         self.result = result
         self.error = error
         self.records: list[dict[str, Any]] = []
         self.close_calls = 0
 
-    async def write(self, record: dict[str, Any]) -> bool:
+    def write(self, record: dict[str, Any]) -> bool:
+        """Capture a record or raise the configured error."""
+
         if self.error is not None:
             raise self.error
         self.records.append(record)
         return self.result
 
-    async def close(self) -> None:
+    def close(self) -> None:
+        """Record writer cleanup."""
+
         self.close_calls += 1
 
 
 def test_source_failure_gets_one_reconnect_and_retry() -> None:
-    async def run() -> None:
-        client = FakeClient([OSError("first"), sample()])
-        writer = FakeWriter()
-        collector = SnapshotCollector(app_settings(), client, writer)
+    """Retry one source failure only after replacing its connection."""
 
-        record = await collector.poll_once(1)
+    client = FakeClient([OSError("first"), sample()])
+    writer = FakeWriter()
+    collector = SnapshotCollector(app_settings(), client, writer)
 
-        assert record["measurement"] == "HiCubeNeo"
-        assert client.connect_calls == 2
-        assert client.close_calls == 1
-        assert client.read_calls == 2
-        assert len(writer.records) == 1
+    record = collector.poll_once(1)
 
-    asyncio.run(run())
+    assert record["measurement"] == "HiCubeNeo"
+    assert client.connect_calls == 2
+    assert client.close_calls == 1
+    assert client.read_calls == 2
+    assert len(writer.records) == 1
 
 
 def test_cleanup_failure_does_not_skip_the_source_retry() -> None:
-    async def run() -> None:
-        client = FakeClient(
-            [OSError("first read"), sample()],
-            close_errors=[OSError("disconnect failed")],
-        )
-        writer = FakeWriter()
-        collector = SnapshotCollector(app_settings(), client, writer)
+    """Continue the one replacement attempt after failed source cleanup."""
 
-        await collector.poll_once(1)
+    client = FakeClient(
+        [OSError("first read"), sample()],
+        close_errors=[OSError("disconnect failed")],
+    )
+    writer = FakeWriter()
+    collector = SnapshotCollector(app_settings(), client, writer)
 
-        assert client.close_calls == 1
-        assert client.connect_calls == 2
-        assert client.read_calls == 2
-        assert len(writer.records) == 1
+    collector.poll_once(1)
 
-    asyncio.run(run())
+    assert client.close_calls == 1
+    assert client.connect_calls == 2
+    assert client.read_calls == 2
+    assert len(writer.records) == 1
 
 
 def test_lifetime_failures_do_not_reset_after_success() -> None:
-    async def run() -> None:
-        client = FakeClient(
-            [
-                OSError("a1"),
-                OSError("a2"),
-                sample(),
-                OSError("b1"),
-                OSError("b2"),
-            ]
-        )
-        writer = FakeWriter()
-        collector = SnapshotCollector(
-            app_settings(),
-            client,
-            writer,
-            exception_threshold=2,
-        )
+    """Retain cumulative unresolved failures across a successful cycle."""
 
-        assert await collector.run_cycle(1) is False
-        assert collector.lifetime_exception_count == 1
-        assert await collector.run_cycle(2) is True
-        assert collector.lifetime_exception_count == 1
-        with pytest.raises(OSError, match="b2"):
-            await collector.run_cycle(3)
-        assert collector.lifetime_exception_count == 2
+    client = FakeClient(
+        [
+            OSError("a1"),
+            OSError("a2"),
+            sample(),
+            OSError("b1"),
+            OSError("b2"),
+        ]
+    )
+    writer = FakeWriter()
+    collector = SnapshotCollector(
+        app_settings(),
+        client,
+        writer,
+        exception_threshold=2,
+    )
 
-    asyncio.run(run())
+    assert collector.run_cycle(1) is False
+    assert collector.lifetime_exception_count == 1
+    assert collector.run_cycle(2) is True
+    assert collector.lifetime_exception_count == 1
+    with pytest.raises(OSError, match="b2"):
+        collector.run_cycle(3)
+    assert collector.lifetime_exception_count == 2
 
 
 def test_run_closes_source_and_writer_after_failure() -> None:
-    async def run() -> None:
-        client = FakeClient([sample()])
-        writer = FakeWriter(error=RuntimeError("write failed"))
-        collector = SnapshotCollector(app_settings(), client, writer)
+    """Close both owned resources after a fatal one-shot write failure."""
 
-        with pytest.raises(RuntimeError, match="write failed"):
-            await collector.run(once=True, stop_event=asyncio.Event())
+    client = FakeClient([sample()])
+    writer = FakeWriter(error=RuntimeError("write failed"))
+    collector = SnapshotCollector(app_settings(), client, writer)
 
-        assert client.close_calls == 1
-        assert writer.close_calls == 1
+    with pytest.raises(RuntimeError, match="write failed"):
+        collector.run(once=True, stop_event=threading.Event())
 
-    asyncio.run(run())
+    assert client.close_calls == 1
+    assert writer.close_calls == 1
 
 
 def test_writer_failure_counts_toward_lifetime_threshold() -> None:
-    async def run() -> None:
-        client = FakeClient([sample(), sample()])
-        writer = FakeWriter(error=RuntimeError("write failed"))
-        collector = SnapshotCollector(
-            app_settings(),
-            client,
-            writer,
-            exception_threshold=2,
-        )
+    """Count unresolved write failures with source failures at one threshold."""
 
-        assert await collector.run_cycle(1) is False
-        with pytest.raises(RuntimeError, match="write failed"):
-            await collector.run_cycle(2)
-        assert collector.lifetime_exception_count == 2
+    client = FakeClient([sample(), sample()])
+    writer = FakeWriter(error=RuntimeError("write failed"))
+    collector = SnapshotCollector(
+        app_settings(),
+        client,
+        writer,
+        exception_threshold=2,
+    )
 
-    asyncio.run(run())
+    assert collector.run_cycle(1) is False
+    with pytest.raises(RuntimeError, match="write failed"):
+        collector.run_cycle(2)
+    assert collector.lifetime_exception_count == 2
 
 
 def test_writer_closes_even_when_source_close_fails() -> None:
+    """Always close the writer when final source cleanup raises."""
+
     class CloseFailingClient(FakeClient):
-        async def close(self) -> None:
-            await super().close()
+        """Raise after performing ordinary fake source cleanup.
+
+        The subclass preserves base connection-state and call-count behavior,
+        then exposes the cleanup error. It verifies that writer cleanup remains
+        in the collector's ``finally`` path when source shutdown fails.
+        """
+
+        def close(self) -> None:
+            """Record cleanup and then expose a source close failure."""
+
+            super().close()
             raise OSError("source close failed")
 
-    async def run() -> None:
-        client = CloseFailingClient([sample()])
-        writer = FakeWriter()
-        collector = SnapshotCollector(app_settings(), client, writer)
+    client = CloseFailingClient([sample()])
+    writer = FakeWriter()
+    collector = SnapshotCollector(app_settings(), client, writer)
 
-        with pytest.raises(OSError, match="source close failed"):
-            await collector.close()
-        assert writer.close_calls == 1
-
-    asyncio.run(run())
+    with pytest.raises(OSError, match="source close failed"):
+        collector.close()
+    assert writer.close_calls == 1
 
 
 def test_dry_run_does_not_construct_influx_writer_or_read_auth(
     tmp_path: Path,
 ) -> None:
-    async def run() -> None:
-        settings_path = tmp_path / "settings.toml"
-        settings_path.write_text(
-            """
+    """Exercise the real source seam while keeping credentials and writes unused."""
+
+    settings_path = tmp_path / "settings.toml"
+    settings_path.write_text(
+        """
 ip_address = "192.0.2.1"
 interval_s = 30
 timeout_s = 10
 """.strip(),
-            encoding="utf-8",
-        )
-        fake_client = FakeClient([sample()])
+        encoding="utf-8",
+    )
+    fake_client = FakeClient([sample()])
 
-        def client_factory(**kwargs: Any) -> FakeClient:
-            assert kwargs == {
-                "ip_address": "192.0.2.1",
-                "port": 4840,
-                "timeout_s": 10.0,
-            }
-            return fake_client
+    def client_factory(**kwargs: Any) -> FakeClient:
+        """Validate source construction and return the fake source."""
 
-        def writer_factory(_: Any) -> FakeWriter:
-            raise AssertionError("dry-run constructed an InfluxDB writer")
+        assert kwargs == {
+            "ip_address": "192.0.2.1",
+            "port": 4840,
+            "timeout_s": 10.0,
+        }
+        return fake_client
 
-        args = argparse.Namespace(
-            settings=settings_path,
-            once=True,
-            dry_run=True,
-        )
-        result = await run_application(
-            args,
-            client_factory=client_factory,
-            writer_factory=writer_factory,
-        )
+    def writer_factory(_: Any) -> FakeWriter:
+        """Fail if dry-run attempts to construct an InfluxDB writer."""
 
-        assert result == 0
-        assert fake_client.read_calls == 1
-        assert fake_client.close_calls == 1
+        raise AssertionError("dry-run constructed an InfluxDB writer")
 
-    asyncio.run(run())
+    args = argparse.Namespace(
+        settings=settings_path,
+        once=True,
+        dry_run=True,
+    )
+    result = run_application(
+        args,
+        client_factory=client_factory,
+        writer_factory=writer_factory,
+    )
+
+    assert result == 0
+    assert fake_client.read_calls == 1
+    assert fake_client.close_calls == 1
 
 
 def test_next_poll_deadline_uses_cycle_start_and_recovers_from_overrun() -> None:
+    """Preserve cycle-start deadlines and skip catch-up overlap after overrun."""
+
     assert next_poll_deadline(previous=10, now=12, interval_s=5) == 15
     assert next_poll_deadline(previous=10, now=17, interval_s=5) == 22
 
 
 def test_continuous_run_stops_and_cleans_up_without_an_extra_poll() -> None:
+    """Wake from the event and exit without starting a second cycle."""
+
     class StoppingWriter(FakeWriter):
-        def __init__(self, stop_event: asyncio.Event) -> None:
+        """Request collector shutdown after processing the first record.
+
+        The inherited writer still captures the mapped point before setting the
+        shared event. This models a signal arriving at the end of a cycle and
+        proves that continuous mode exits without an extra poll.
+        """
+
+        def __init__(self, stop_event: threading.Event) -> None:
+            """Bind the event that the first write will set."""
+
             super().__init__()
             self.stop_event = stop_event
 
-        async def write(self, record: dict[str, Any]) -> bool:
-            result = await super().write(record)
+        def write(self, record: dict[str, Any]) -> bool:
+            """Capture the record and request a graceful stop."""
+
+            result = super().write(record)
             self.stop_event.set()
             return result
 
-    async def run() -> None:
-        stop_event = asyncio.Event()
-        client = FakeClient([sample()])
-        writer = StoppingWriter(stop_event)
-        collector = SnapshotCollector(app_settings(), client, writer)
+    stop_event = threading.Event()
+    client = FakeClient([sample()])
+    writer = StoppingWriter(stop_event)
+    collector = SnapshotCollector(app_settings(), client, writer)
 
-        await collector.run(once=False, stop_event=stop_event)
+    collector.run(once=False, stop_event=stop_event)
 
-        assert client.read_calls == 1
-        assert client.close_calls == 1
-        assert writer.close_calls == 1
-
-    asyncio.run(run())
+    assert client.read_calls == 1
+    assert client.close_calls == 1
+    assert writer.close_calls == 1
 
 
 def test_dry_run_writer_returns_false_and_closes() -> None:
-    async def run() -> None:
-        writer = DryRunWriter()
-        assert await writer.write({"measurement": "test"}) is False
-        await writer.close()
+    """Keep the dry-run writer synchronous and resource-free."""
 
-    asyncio.run(run())
+    writer = DryRunWriter()
+    assert writer.write({"measurement": "test"}) is False
+    writer.close()

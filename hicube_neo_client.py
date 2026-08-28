@@ -1,29 +1,47 @@
-"""Read-only async snapshot client for the Pfeiffer HiCube Neo PVViewer model."""
+"""Read-only synchronous client for the Pfeiffer HiCube Neo PVViewer model.
+
+The public client owns one ``asyncua.sync.Client`` session, resolves the vendor
+namespace by URI, performs exact batched Value reads, and normalizes them into a
+station snapshot. Discovery uses the same protocol implementation and bounded
+worker threads; no function in this module writes a Value or calls a Method.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import math
-from collections.abc import Awaitable, Callable
+import socket
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from asyncua import Client, ua
+from asyncua import ua
+from asyncua.sync import Client
 
 PVVIEWER_NAMESPACE_URI = "urn:pvviewer:NodeOPCUA-Server"
 OPC_UA_PORT = 4840
 
 
 class HiCubeNeoReadError(RuntimeError):
-    """Raised when a HiCube Neo snapshot cannot be normalized safely."""
+    """Report a snapshot that cannot be read or normalized without data loss.
+
+    Transport exceptions retain their original types. This exception is used
+    for relay-owned validation failures such as bad OPC UA quality, malformed
+    values, missing required Values, or an invalid result count.
+    """
 
 
 @dataclass(frozen=True)
 class HiCubeNeoCandidate:
-    """One host with an open OPC UA port and its HiCube compatibility result."""
+    """Describe one open OPC UA endpoint checked during network discovery.
+
+    ``verified`` is true only after the PVViewer namespace resolves and the
+    P1/TC 80 serial Value passes the same quality and normalization rules used
+    by normal acquisition. Unverified candidates retain a concise error.
+    """
 
     ip_address: str
     endpoint: str
@@ -34,7 +52,12 @@ class HiCubeNeoCandidate:
 
 @dataclass(frozen=True)
 class TelemetryNode:
-    """One exact read-only PVViewer node and its normalized value contract."""
+    """Define one exact read-only PVViewer node and its normalization contract.
+
+    ``attribute`` is the stable source-facing Python name. ``identifier`` is
+    the exact vendor String NodeId and must not be inferred by browsing.
+    ``required`` controls whether an absent Value rejects the whole snapshot.
+    """
 
     attribute: str
     identifier: str
@@ -90,7 +113,12 @@ TELEMETRY_NODES = (
 
 @dataclass(frozen=True)
 class HiCubeNeoSample:
-    """One normalized station snapshot using a collector UTC timestamp."""
+    """Hold one normalized station snapshot and its collector UTC timestamp.
+
+    Source-facing names remain independent of the Grafana-visible schema.
+    Optional attributes are ``None`` only for an absent optional vendor node or
+    a Good DataValue that contains no value.
+    """
 
     observed_at: datetime
     serial_number: str
@@ -113,6 +141,8 @@ class HiCubeNeoSample:
 
 
 def _normalize_number(value: Any, *, attribute: str) -> float:
+    """Return a finite float while rejecting booleans and nonnumeric values."""
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise HiCubeNeoReadError(f"{attribute} is not numeric")
     number = float(value)
@@ -122,6 +152,8 @@ def _normalize_number(value: Any, *, attribute: str) -> float:
 
 
 def _normalize_integer(value: Any, *, attribute: str) -> int:
+    """Return an integer from the device's integral numeric representation."""
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise HiCubeNeoReadError(f"{attribute} is not numeric")
     number = float(value)
@@ -131,12 +163,16 @@ def _normalize_integer(value: Any, *, attribute: str) -> int:
 
 
 def _normalize_string(value: Any, *, attribute: str) -> str:
+    """Return a device string without coercing another OPC UA datatype."""
+
     if not isinstance(value, str):
         raise HiCubeNeoReadError(f"{attribute} is not a string")
     return value
 
 
 def _clean_serial_number(value: str) -> str:
+    """Strip the P1/TC 80 serial and reject an empty device identity."""
+
     serial_number = value.strip()
     if not serial_number:
         raise HiCubeNeoReadError("serial_number is empty")
@@ -144,6 +180,8 @@ def _clean_serial_number(value: str) -> str:
 
 
 def _normalize_value(node: TelemetryNode, data_value: ua.DataValue) -> Any:
+    """Validate one DataValue's quality and apply its declared type contract."""
+
     status = data_value.StatusCode
     if not status.is_good():
         if not node.required and status.value == ua.StatusCodes.BadNodeIdUnknown:
@@ -167,21 +205,19 @@ def _normalize_value(node: TelemetryNode, data_value: ua.DataValue) -> Any:
     return _normalize_string(value, attribute=node.attribute)
 
 
-async def _tcp_port_is_open(ip_address: str, port: int, timeout_s: float) -> bool:
+def _tcp_port_is_open(ip_address: str, port: int, timeout_s: float) -> bool:
+    """Return whether a bounded TCP connection to one candidate succeeds."""
+
     try:
-        _, writer = await asyncio.wait_for(
-            asyncio.open_connection(ip_address, port),
-            timeout=timeout_s,
-        )
-    except (OSError, TimeoutError):
+        with socket.create_connection((ip_address, port), timeout=timeout_s):
+            return True
+    except OSError:
         return False
-    writer.close()
-    with suppress(Exception):
-        await writer.wait_closed()
-    return True
 
 
 def _validate_port(port: int) -> int:
+    """Validate a TCP port without accepting booleans as integers."""
+
     if (
         isinstance(port, bool)
         or not isinstance(port, int)
@@ -192,7 +228,19 @@ def _validate_port(port: int) -> int:
 
 
 class HiCubeNeoClient:
-    """Own one read-only HiCube Neo OPC UA session and normalize snapshots."""
+    """Own one synchronous read-only HiCube Neo OPC UA session.
+
+    The class wraps ``asyncua.sync.Client`` rather than exposing asyncua's
+    asynchronous API to the relay. ``connect`` resolves the current namespace
+    index and exact String NodeIds. ``read_sample`` issues one Read service for
+    every mapped Value, validates quality before normalization, and timestamps
+    the completed snapshot with the collector clock. ``close`` is idempotent
+    and also stops the synchronous wrapper's private event-loop thread.
+
+    The class does not browse for approximate matches, enable asyncua automatic
+    reconnection, write Values, or call Methods. Callers own recovery and may
+    replace a failed instance connection once before counting a failure.
+    """
 
     def __init__(
         self,
@@ -203,6 +251,8 @@ class HiCubeNeoClient:
         client_factory: Callable[..., Any] = Client,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        """Configure an endpoint without opening a network connection."""
+
         host = f"[{ip_address}]" if ":" in ip_address else ip_address
         self.port = _validate_port(port)
         self.endpoint = f"opc.tcp://{host}:{self.port}"
@@ -214,10 +264,12 @@ class HiCubeNeoClient:
 
     @property
     def is_connected(self) -> bool:
+        """Return whether this adapter currently owns a connected client."""
+
         return self._client is not None
 
     @classmethod
-    async def discover_devices(
+    def discover_devices(
         cls,
         network: str,
         *,
@@ -225,10 +277,16 @@ class HiCubeNeoClient:
         timeout_s: float = 2.0,
         concurrency: int = 32,
         max_hosts: int = 4096,
-        tcp_probe: Callable[[str, int, float], Awaitable[bool]] = _tcp_port_is_open,
+        tcp_probe: Callable[[str, int, float], bool] = _tcp_port_is_open,
         client_factory: Callable[..., Any] = Client,
     ) -> list[HiCubeNeoCandidate]:
-        """Scan one explicit IP network and port, then verify OPC UA candidates."""
+        """Scan one explicit network with bounded workers and verify candidates.
+
+        Closed ports are omitted. Every open port is checked with the same
+        read-only namespace and P1/TC 80 serial path as normal acquisition.
+        Results retain ascending network-address order even though probes run
+        concurrently.
+        """
 
         port = _validate_port(port)
         if timeout_s <= 0:
@@ -241,85 +299,94 @@ class HiCubeNeoClient:
         addresses = [str(address) for address in parsed_network.hosts()]
         if len(addresses) > max_hosts:
             raise ValueError(f"network contains more than {max_hosts} host addresses")
+        if not addresses:
+            return []
 
-        semaphore = asyncio.Semaphore(concurrency)
+        def probe(ip_address: str) -> HiCubeNeoCandidate | None:
+            """Probe and verify one address without allowing an exception to escape."""
 
-        async def probe(ip_address: str) -> HiCubeNeoCandidate | None:
-            async with semaphore:
-                if not await tcp_probe(ip_address, port, timeout_s):
-                    return None
-                client = cls(
+            if not tcp_probe(ip_address, port, timeout_s):
+                return None
+            client = cls(
+                ip_address=ip_address,
+                port=port,
+                timeout_s=timeout_s,
+                client_factory=client_factory,
+            )
+            try:
+                client.connect()
+                serial_number = client.read_serial_number()
+                return HiCubeNeoCandidate(
                     ip_address=ip_address,
-                    port=port,
-                    timeout_s=timeout_s,
-                    client_factory=client_factory,
+                    endpoint=client.endpoint,
+                    verified=True,
+                    serial_number=serial_number,
                 )
-                try:
-                    await client.connect()
-                    serial_number = await client.read_serial_number()
-                    return HiCubeNeoCandidate(
-                        ip_address=ip_address,
-                        endpoint=client.endpoint,
-                        verified=True,
-                        serial_number=serial_number,
-                    )
-                except Exception as error:
-                    return HiCubeNeoCandidate(
-                        ip_address=ip_address,
-                        endpoint=client.endpoint,
-                        verified=False,
-                        error=f"{type(error).__name__}: {error}",
-                    )
-                finally:
-                    with suppress(Exception):
-                        await client.close()
+            except Exception as error:
+                return HiCubeNeoCandidate(
+                    ip_address=ip_address,
+                    endpoint=client.endpoint,
+                    verified=False,
+                    error=f"{type(error).__name__}: {error}",
+                )
+            finally:
+                with suppress(Exception):
+                    client.close()
 
-        results = await asyncio.gather(*(probe(address) for address in addresses))
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            results = list(executor.map(probe, addresses))
         return [candidate for candidate in results if candidate is not None]
 
-    async def connect(self) -> None:
-        """Open a session and resolve the PVViewer namespace by URI."""
+    def connect(self) -> None:
+        """Open one session and resolve exact nodes through the namespace URI."""
 
         if self._client is not None:
             return
-        client = self._client_factory(
-            url=self.endpoint,
-            timeout=self.timeout_s,
-            auto_reconnect=False,
-        )
+        client = self._client_factory(url=self.endpoint, timeout=self.timeout_s)
         try:
-            await client.connect()
-            namespace_index = await client.get_namespace_index(
-                PVVIEWER_NAMESPACE_URI
-            )
-            node_ids = [
-                ua.StringNodeId(node.identifier, namespace_index)
+            client.connect()
+            namespace_index = client.get_namespace_index(PVVIEWER_NAMESPACE_URI)
+            nodes = [
+                client.get_node(ua.StringNodeId(node.identifier, namespace_index))
                 for node in TELEMETRY_NODES
             ]
         except BaseException:
             with suppress(Exception):
-                await client.disconnect()
+                client.disconnect()
             raise
         self._client = client
-        self._nodes = node_ids
+        self._nodes = nodes
 
-    async def read_sample(self) -> HiCubeNeoSample:
-        """Read all configured Values in one service call; never write or call Methods."""
+    def _read_values(
+        self,
+        nodes: list[Any],
+        *,
+        timestamps: ua.TimestampsToReturn,
+    ) -> list[ua.DataValue]:
+        """Issue one explicit synchronous Read service for the supplied nodes."""
 
-        if self._client is None:
+        if self._client is None or not nodes:
             raise HiCubeNeoReadError("HiCube Neo client is not connected")
         parameters = ua.ReadParameters(
             MaxAge=0,
-            TimestampsToReturn=ua.TimestampsToReturn.Both,
+            TimestampsToReturn=timestamps,
             NodesToRead=[
                 ua.ReadValueId(
-                    NodeId=node_id,
+                    NodeId=node.nodeid,
                     AttributeId=ua.AttributeIds.Value,
                 )
-                for node_id in self._nodes
+                for node in nodes
             ],
         )
-        data_values = await self._client.uaclient.read(parameters)
+        return nodes[0].read_params(parameters)
+
+    def read_sample(self) -> HiCubeNeoSample:
+        """Read all configured Values in one call and normalize one snapshot."""
+
+        data_values = self._read_values(
+            self._nodes,
+            timestamps=ua.TimestampsToReturn.Both,
+        )
         if len(data_values) != len(TELEMETRY_NODES):
             raise HiCubeNeoReadError(
                 "snapshot returned an unexpected number of DataValues"
@@ -338,32 +405,23 @@ class HiCubeNeoClient:
             **values,
         )
 
-    async def read_serial_number(self) -> str:
-        """Read the P1/TC 80 drive serial used to verify a discovery candidate."""
+    def read_serial_number(self) -> str:
+        """Read the P1/TC 80 drive serial used to verify one candidate."""
 
-        if self._client is None:
-            raise HiCubeNeoReadError("HiCube Neo client is not connected")
-        parameters = ua.ReadParameters(
-            MaxAge=0,
-            TimestampsToReturn=ua.TimestampsToReturn.Neither,
-            NodesToRead=[
-                ua.ReadValueId(
-                    NodeId=self._nodes[0],
-                    AttributeId=ua.AttributeIds.Value,
-                )
-            ],
+        data_values = self._read_values(
+            self._nodes[:1],
+            timestamps=ua.TimestampsToReturn.Neither,
         )
-        data_values = await self._client.uaclient.read(parameters)
         if len(data_values) != 1:
             raise HiCubeNeoReadError("serial read returned an unexpected result count")
         value = _normalize_value(TELEMETRY_NODES[0], data_values[0])
         return _clean_serial_number(value)
 
-    async def close(self) -> None:
-        """Close the OPC UA session idempotently."""
+    def close(self) -> None:
+        """Disconnect idempotently and release the wrapper event-loop thread."""
 
         client = self._client
         self._client = None
         self._nodes = []
         if client is not None:
-            await client.disconnect()
+            client.disconnect()

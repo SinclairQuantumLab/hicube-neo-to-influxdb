@@ -1,13 +1,14 @@
-"""Test read-only OPC UA normalization, cleanup, and device discovery offline."""
+"""Test synchronous OPC UA normalization, cleanup, and discovery offline."""
 
-import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
 from asyncua import ua
+from asyncua.sync import Client as SyncClient
 
+import hicube_neo_client
 from hicube_neo_client import (
     PVVIEWER_NAMESPACE_URI,
     TELEMETRY_NODES,
@@ -18,11 +19,23 @@ from hicube_neo_client import (
 from query_device import main as query_device_main
 
 
-class FakeUaClient:
-    def __init__(self, owner: "FakeAsyncUAClient") -> None:
-        self.owner = owner
+class FakeSyncNode:
+    """Expose the synchronous node surface used for one explicit batch Read.
 
-    async def read(self, parameters: ua.ReadParameters) -> list[ua.DataValue]:
+    Each instance retains its exact NodeId and delegates ``read_params`` to the
+    owning fake client. This mirrors the narrow ``SyncNode`` behavior consumed
+    by the production adapter without running an event loop or network server.
+    """
+
+    def __init__(self, owner: "FakeSyncUAClient", nodeid: ua.NodeId) -> None:
+        """Bind one NodeId to its fake client state."""
+
+        self.owner = owner
+        self.nodeid = nodeid
+
+    def read_params(self, parameters: ua.ReadParameters) -> list[ua.DataValue]:
+        """Record and satisfy one ReadParameters request from fake values."""
+
         self.owner.read_calls += 1
         self.owner.read_parameters = parameters
         if self.owner.read_results_override is not None:
@@ -33,7 +46,14 @@ class FakeUaClient:
         ]
 
 
-class FakeAsyncUAClient:
+class FakeSyncUAClient:
+    """Model the narrow ``asyncua.sync.Client`` surface used by the adapter.
+
+    Tests configure connection and namespace failures independently, record
+    every lifecycle call, and return synchronous fake nodes for exact NodeIds.
+    No background thread, socket, Value write, or Method call is created.
+    """
+
     def __init__(
         self,
         *,
@@ -42,40 +62,54 @@ class FakeAsyncUAClient:
         connect_error: Exception | None = None,
         namespace_error: Exception | None = None,
     ) -> None:
+        """Configure deterministic connection, namespace, and Value behavior."""
+
         self.values = values
         self.namespace_index = namespace_index
         self.connect_error = connect_error
         self.namespace_error = namespace_error
         self.url: str | None = None
         self.timeout: float | None = None
-        self.auto_reconnect: bool | None = None
         self.connect_calls = 0
         self.disconnect_calls = 0
         self.namespace_uris: list[str] = []
         self.read_calls = 0
         self.read_parameters: ua.ReadParameters | None = None
         self.read_results_override: list[ua.DataValue] | None = None
-        self.uaclient = FakeUaClient(self)
 
-    async def connect(self) -> None:
+    def connect(self) -> None:
+        """Record a synchronous connection or raise the configured error."""
+
         self.connect_calls += 1
         if self.connect_error is not None:
             raise self.connect_error
 
-    async def disconnect(self) -> None:
+    def disconnect(self) -> None:
+        """Record synchronous cleanup."""
+
         self.disconnect_calls += 1
 
-    async def get_namespace_index(self, uri: str) -> int:
+    def get_namespace_index(self, uri: str) -> int:
+        """Resolve the configured namespace index or raise its fake error."""
+
         self.namespace_uris.append(uri)
         if self.namespace_error is not None:
             raise self.namespace_error
         return self.namespace_index
+
+    def get_node(self, nodeid: ua.NodeId) -> FakeSyncNode:
+        """Return a synchronous fake node for an exact NodeId."""
+
+        return FakeSyncNode(self, nodeid)
+
 
 def data_value(
     value: object,
     *,
     status: int = ua.StatusCodes.Good,
 ) -> ua.DataValue:
+    """Build a timestamped DataValue with explicit quality for one test."""
+
     return ua.DataValue(
         Value=ua.Variant(value),
         StatusCode=ua.StatusCode(status),
@@ -85,6 +119,8 @@ def data_value(
 
 
 def good_values() -> dict[str, ua.DataValue]:
+    """Return one complete valid response keyed by exact PVViewer identifier."""
+
     raw_values: dict[str, object] = {
         "P1_355_Serial No": "SN123456",
         "P1_303_Error code": "000000",
@@ -107,24 +143,28 @@ def good_values() -> dict[str, ua.DataValue]:
     return {identifier: data_value(value) for identifier, value in raw_values.items()}
 
 
-def make_factory(
-    fake: FakeAsyncUAClient,
-) -> Callable[..., FakeAsyncUAClient]:
-    def factory(
-        *,
-        url: str,
-        timeout: float,
-        auto_reconnect: bool,
-    ) -> FakeAsyncUAClient:
+def make_factory(fake: FakeSyncUAClient) -> Callable[..., FakeSyncUAClient]:
+    """Return a constructor seam that records synchronous Client arguments."""
+
+    def factory(*, url: str, timeout: float) -> FakeSyncUAClient:
+        """Return the supplied fake after recording endpoint options."""
+
         fake.url = url
         fake.timeout = timeout
-        fake.auto_reconnect = auto_reconnect
         return fake
 
     return factory
 
 
+def test_default_client_factory_is_asyncua_sync_wrapper() -> None:
+    """Keep the production adapter on asyncua's public synchronous wrapper."""
+
+    assert hicube_neo_client.Client is SyncClient
+
+
 def test_exact_pvviewer_node_mapping_is_source_specific() -> None:
+    """Protect every exact source identifier from accidental genericization."""
+
     assert PVVIEWER_NAMESPACE_URI == "urn:pvviewer:NodeOPCUA-Server"
     assert {node.attribute: node.identifier for node in TELEMETRY_NODES} == {
         "serial_number": "P1_355_Serial No",
@@ -148,49 +188,43 @@ def test_exact_pvviewer_node_mapping_is_source_specific() -> None:
 
 
 def test_connect_resolves_namespace_uri_and_read_uses_one_batch() -> None:
-    async def run() -> None:
-        fake = FakeAsyncUAClient(values=good_values(), namespace_index=7)
-        observed_at = datetime(2026, 8, 28, 4, 5, 6, tzinfo=UTC)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=4.5,
-            client_factory=make_factory(fake),
-            clock=lambda: observed_at,
-        )
+    """Resolve the URI each session and preserve the single quality-aware Read."""
 
-        await client.connect()
-        sample = await client.read_sample()
+    fake = FakeSyncUAClient(values=good_values(), namespace_index=7)
+    observed_at = datetime(2026, 8, 28, 4, 5, 6, tzinfo=UTC)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=4.5,
+        client_factory=make_factory(fake),
+        clock=lambda: observed_at,
+    )
 
-        assert fake.url == "opc.tcp://192.0.2.1:4840"
-        assert fake.timeout == 4.5
-        assert fake.auto_reconnect is False
-        assert fake.namespace_uris == [PVVIEWER_NAMESPACE_URI]
-        assert fake.read_calls == 1
-        assert fake.read_parameters is not None
-        assert fake.read_parameters.MaxAge == 0
-        assert (
-            fake.read_parameters.TimestampsToReturn
-            == ua.TimestampsToReturn.Both
-        )
-        assert {
-            item.NodeId.NamespaceIndex
-            for item in fake.read_parameters.NodesToRead
-        } == {7}
-        assert all(
-            item.AttributeId == ua.AttributeIds.Value
-            for item in fake.read_parameters.NodesToRead
-        )
-        assert sample.observed_at == observed_at
-        assert sample.serial_number == "SN123456"
-        assert sample.p1_error_code == "000000"
-        assert sample.p1_actual_speed_hz == 1000.0
-        assert sample.p1_drive_current_a == 1.25
-        assert sample.p1_pump_operating_hours_h == 123.0
-        assert sample.p1_pump_cycles == 9
-        assert sample.p2_actual_speed_hz == 30.0
-        assert sample.g1_pressure_mbar == 1.2e-6
+    client.connect()
+    sample = client.read_sample()
 
-    asyncio.run(run())
+    assert fake.url == "opc.tcp://192.0.2.1:4840"
+    assert fake.timeout == 4.5
+    assert fake.namespace_uris == [PVVIEWER_NAMESPACE_URI]
+    assert fake.read_calls == 1
+    assert fake.read_parameters is not None
+    assert fake.read_parameters.MaxAge == 0
+    assert fake.read_parameters.TimestampsToReturn == ua.TimestampsToReturn.Both
+    assert {
+        item.NodeId.NamespaceIndex for item in fake.read_parameters.NodesToRead
+    } == {7}
+    assert all(
+        item.AttributeId == ua.AttributeIds.Value
+        for item in fake.read_parameters.NodesToRead
+    )
+    assert sample.observed_at == observed_at
+    assert sample.serial_number == "SN123456"
+    assert sample.p1_error_code == "000000"
+    assert sample.p1_actual_speed_hz == 1000.0
+    assert sample.p1_drive_current_a == 1.25
+    assert sample.p1_pump_operating_hours_h == 123.0
+    assert sample.p1_pump_cycles == 9
+    assert sample.p2_actual_speed_hz == 30.0
+    assert sample.g1_pressure_mbar == 1.2e-6
 
 
 @pytest.mark.parametrize(
@@ -205,6 +239,8 @@ def test_client_builds_endpoint_with_configured_port(
     port: int,
     endpoint: str,
 ) -> None:
+    """Carry validated IPv4 and IPv6 custom ports into the OPC UA endpoint."""
+
     client = HiCubeNeoClient(
         ip_address=ip_address,
         port=port,
@@ -215,46 +251,42 @@ def test_client_builds_endpoint_with_configured_port(
 
 
 def test_bad_required_node_fails_the_snapshot() -> None:
-    async def run() -> None:
-        values = good_values()
-        values["P1_355_Serial No"] = data_value(
-            None,
-            status=ua.StatusCodes.BadNodeIdUnknown,
-        )
-        fake = FakeAsyncUAClient(values=values)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        await client.connect()
+    """Reject a required Value with BadNodeIdUnknown quality."""
 
-        with pytest.raises(HiCubeNeoReadError, match="serial_number"):
-            await client.read_sample()
+    values = good_values()
+    values["P1_355_Serial No"] = data_value(
+        None,
+        status=ua.StatusCodes.BadNodeIdUnknown,
+    )
+    fake = FakeSyncUAClient(values=values)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    client.connect()
 
-    asyncio.run(run())
+    with pytest.raises(HiCubeNeoReadError, match="serial_number"):
+        client.read_sample()
 
 
 def test_missing_optional_node_is_omitted() -> None:
-    async def run() -> None:
-        values = good_values()
-        values["P1_310_DrvCurrent"] = data_value(
-            None,
-            status=ua.StatusCodes.BadNodeIdUnknown,
-        )
-        fake = FakeAsyncUAClient(values=values)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        await client.connect()
+    """Represent an absent optional node as None without rejecting the sample."""
 
-        sample = await client.read_sample()
+    values = good_values()
+    values["P1_310_DrvCurrent"] = data_value(
+        None,
+        status=ua.StatusCodes.BadNodeIdUnknown,
+    )
+    fake = FakeSyncUAClient(values=values)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    client.connect()
 
-        assert sample.p1_drive_current_a is None
-
-    asyncio.run(run())
+    assert client.read_sample().p1_drive_current_a is None
 
 
 @pytest.mark.parametrize(
@@ -269,24 +301,23 @@ def test_good_null_value_obeys_required_policy(
     attribute: str,
     required: bool,
 ) -> None:
-    async def run() -> None:
-        values = good_values()
-        values[identifier] = data_value(None)
-        fake = FakeAsyncUAClient(values=values)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        await client.connect()
+    """Accept a Good null only for telemetry declared optional."""
 
-        if required:
-            with pytest.raises(HiCubeNeoReadError, match=attribute):
-                await client.read_sample()
-        else:
-            assert getattr(await client.read_sample(), attribute) is None
+    values = good_values()
+    values[identifier] = data_value(None)
+    fake = FakeSyncUAClient(values=values)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    client.connect()
 
-    asyncio.run(run())
+    if required:
+        with pytest.raises(HiCubeNeoReadError, match=attribute):
+            client.read_sample()
+    else:
+        assert getattr(client.read_sample(), attribute) is None
 
 
 @pytest.mark.parametrize(
@@ -294,86 +325,79 @@ def test_good_null_value_obeys_required_policy(
     [ua.StatusCodes.BadNoCommunication, ua.StatusCodes.UncertainLastUsableValue],
 )
 def test_unexpected_non_good_optional_node_still_fails(status: int) -> None:
-    async def run() -> None:
-        values = good_values()
-        values["P1_310_DrvCurrent"] = data_value(
-            None,
-            status=status,
-        )
-        fake = FakeAsyncUAClient(values=values)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        await client.connect()
+    """Reject unexpected Bad or Uncertain quality on optional telemetry."""
 
-        with pytest.raises(HiCubeNeoReadError, match="p1_drive_current_a"):
-            await client.read_sample()
+    values = good_values()
+    values["P1_310_DrvCurrent"] = data_value(None, status=status)
+    fake = FakeSyncUAClient(values=values)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    client.connect()
 
-    asyncio.run(run())
+    with pytest.raises(HiCubeNeoReadError, match="p1_drive_current_a"):
+        client.read_sample()
 
 
 def test_partial_connect_failure_is_cleaned_up_and_close_is_idempotent() -> None:
-    async def run() -> None:
-        fake = FakeAsyncUAClient(
-            values=good_values(),
-            connect_error=OSError("offline"),
-        )
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
+    """Disconnect a partially constructed wrapper and avoid duplicate cleanup."""
 
-        with pytest.raises(OSError, match="offline"):
-            await client.connect()
-        assert fake.disconnect_calls == 1
-        assert client.is_connected is False
+    fake = FakeSyncUAClient(
+        values=good_values(),
+        connect_error=OSError("offline"),
+    )
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
 
-        await client.close()
-        assert fake.disconnect_calls == 1
+    with pytest.raises(OSError, match="offline"):
+        client.connect()
+    assert fake.disconnect_calls == 1
+    assert client.is_connected is False
 
-    asyncio.run(run())
+    client.close()
+    assert fake.disconnect_calls == 1
 
 
 def test_namespace_failure_is_cleaned_up() -> None:
-    async def run() -> None:
-        fake = FakeAsyncUAClient(
-            values=good_values(),
-            namespace_error=ValueError("namespace missing"),
-        )
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
+    """Release the wrapper when the expected PVViewer namespace is absent."""
 
-        with pytest.raises(ValueError, match="namespace missing"):
-            await client.connect()
-        assert fake.disconnect_calls == 1
-        assert client.is_connected is False
+    fake = FakeSyncUAClient(
+        values=good_values(),
+        namespace_error=ValueError("namespace missing"),
+    )
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
 
-    asyncio.run(run())
+    with pytest.raises(ValueError, match="namespace missing"):
+        client.connect()
+    assert fake.disconnect_calls == 1
+    assert client.is_connected is False
 
 
 def test_read_requires_connection_and_rejects_result_count_mismatch() -> None:
-    async def run() -> None:
-        fake = FakeAsyncUAClient(values=good_values())
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        with pytest.raises(HiCubeNeoReadError, match="not connected"):
-            await client.read_sample()
+    """Reject disconnected reads and incomplete batch responses."""
 
-        await client.connect()
-        fake.read_results_override = [data_value(1)]
-        with pytest.raises(HiCubeNeoReadError, match="number of DataValues"):
-            await client.read_sample()
+    fake = FakeSyncUAClient(values=good_values())
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    with pytest.raises(HiCubeNeoReadError, match="not connected"):
+        client.read_sample()
 
-    asyncio.run(run())
+    client.connect()
+    fake.read_results_override = [data_value(1)]
+    with pytest.raises(HiCubeNeoReadError, match="number of DataValues"):
+        client.read_sample()
 
 
 @pytest.mark.parametrize(
@@ -391,112 +415,111 @@ def test_malformed_values_fail_without_becoming_influx_fields(
     value: object,
     message: str,
 ) -> None:
-    async def run() -> None:
-        values = good_values()
-        values[identifier] = data_value(value)
-        fake = FakeAsyncUAClient(values=values)
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-        )
-        await client.connect()
+    """Reject malformed device values before they reach record mapping."""
 
-        with pytest.raises(HiCubeNeoReadError, match=message):
-            await client.read_sample()
+    values = good_values()
+    values[identifier] = data_value(value)
+    fake = FakeSyncUAClient(values=values)
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+    )
+    client.connect()
 
-    asyncio.run(run())
+    with pytest.raises(HiCubeNeoReadError, match=message):
+        client.read_sample()
 
 
 def test_clock_is_normalized_to_utc_and_close_is_idempotent() -> None:
-    async def run() -> None:
-        fake = FakeAsyncUAClient(values=good_values())
-        client = HiCubeNeoClient(
-            ip_address="192.0.2.1",
-            timeout_s=5,
-            client_factory=make_factory(fake),
-            clock=lambda: datetime.fromisoformat("2026-08-28T02:00:00-05:00"),
-        )
-        await client.connect()
+    """Normalize an aware collector clock and disconnect exactly once."""
 
-        sample = await client.read_sample()
-        await client.close()
-        await client.close()
+    fake = FakeSyncUAClient(values=good_values())
+    client = HiCubeNeoClient(
+        ip_address="192.0.2.1",
+        timeout_s=5,
+        client_factory=make_factory(fake),
+        clock=lambda: datetime.fromisoformat("2026-08-28T02:00:00-05:00"),
+    )
+    client.connect()
 
-        assert sample.observed_at == datetime(2026, 8, 28, 7, tzinfo=UTC)
-        assert fake.disconnect_calls == 1
+    sample = client.read_sample()
+    client.close()
+    client.close()
 
-    asyncio.run(run())
+    assert sample.observed_at == datetime(2026, 8, 28, 7, tzinfo=UTC)
+    assert fake.disconnect_calls == 1
 
 
 def test_discovery_lists_open_port_candidates_and_verifies_hicube() -> None:
-    async def run() -> None:
-        verified = FakeAsyncUAClient(values=good_values())
-        other_opcua = FakeAsyncUAClient(
-            values=good_values(),
-            namespace_error=ValueError("PVViewer namespace missing"),
-        )
-        clients = {
-            "192.0.2.1": verified,
-            "192.0.2.2": other_opcua,
-        }
-        probed: list[tuple[str, int, float]] = []
+    """Keep bounded discovery ordered while retaining unverified open ports."""
 
-        async def tcp_probe(ip_address: str, port: int, timeout_s: float) -> bool:
-            probed.append((ip_address, port, timeout_s))
-            return ip_address in clients
+    verified = FakeSyncUAClient(values=good_values())
+    other_opcua = FakeSyncUAClient(
+        values=good_values(),
+        namespace_error=ValueError("PVViewer namespace missing"),
+    )
+    clients = {
+        "192.0.2.1": verified,
+        "192.0.2.2": other_opcua,
+    }
+    probed: list[tuple[str, int, float]] = []
 
-        def client_factory(
-            *,
-            url: str,
-            timeout: float,
-            auto_reconnect: bool,
-        ) -> FakeAsyncUAClient:
-            ip_address = url.removeprefix("opc.tcp://").rsplit(":", 1)[0]
-            client = clients[ip_address]
-            client.url = url
-            client.timeout = timeout
-            client.auto_reconnect = auto_reconnect
-            return client
+    def tcp_probe(ip_address: str, port: int, timeout_s: float) -> bool:
+        """Record each TCP probe and expose only configured fake clients."""
 
-        candidates = await HiCubeNeoClient.discover_devices(
-            "192.0.2.0/29",
-            port=3020,
-            timeout_s=0.5,
-            concurrency=2,
-            tcp_probe=tcp_probe,
-            client_factory=client_factory,
-        )
+        probed.append((ip_address, port, timeout_s))
+        return ip_address in clients
 
-        assert [candidate.ip_address for candidate in candidates] == [
-            "192.0.2.1",
-            "192.0.2.2",
-        ]
-        assert candidates[0] == HiCubeNeoCandidate(
-            ip_address="192.0.2.1",
-            endpoint="opc.tcp://192.0.2.1:3020",
-            verified=True,
-            serial_number="SN123456",
-        )
-        assert candidates[1].verified is False
-        assert "PVViewer namespace missing" in (candidates[1].error or "")
-        assert {ip_address for ip_address, _, _ in probed} == {
-            f"192.0.2.{suffix}" for suffix in range(1, 7)
-        }
-        assert all(port == 3020 for _, port, _ in probed)
+    def client_factory(*, url: str, timeout: float) -> FakeSyncUAClient:
+        """Select a fake synchronous client from the requested endpoint."""
 
-    asyncio.run(run())
+        ip_address = url.removeprefix("opc.tcp://").rsplit(":", 1)[0]
+        client = clients[ip_address]
+        client.url = url
+        client.timeout = timeout
+        return client
+
+    candidates = HiCubeNeoClient.discover_devices(
+        "192.0.2.0/29",
+        port=3020,
+        timeout_s=0.5,
+        concurrency=2,
+        tcp_probe=tcp_probe,
+        client_factory=client_factory,
+    )
+
+    assert [candidate.ip_address for candidate in candidates] == [
+        "192.0.2.1",
+        "192.0.2.2",
+    ]
+    assert candidates[0] == HiCubeNeoCandidate(
+        ip_address="192.0.2.1",
+        endpoint="opc.tcp://192.0.2.1:3020",
+        verified=True,
+        serial_number="SN123456",
+    )
+    assert candidates[1].verified is False
+    assert "PVViewer namespace missing" in (candidates[1].error or "")
+    assert {ip_address for ip_address, _, _ in probed} == {
+        f"192.0.2.{suffix}" for suffix in range(1, 7)
+    }
+    assert all(probe_port == 3020 for _, probe_port, _ in probed)
 
 
 def test_query_device_json_uses_library_discovery(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    async def fake_discover(
+    """Keep the JSON CLI as a thin wrapper around synchronous discovery."""
+
+    def fake_discover(
         cls: type[HiCubeNeoClient],
         network: str,
         **options: object,
     ) -> list[HiCubeNeoCandidate]:
+        """Return one deterministic verified candidate to the CLI."""
+
         assert cls is HiCubeNeoClient
         assert network == "192.0.2.1/32"
         assert options["port"] == 3020
@@ -528,6 +551,8 @@ def test_query_device_json_uses_library_discovery(
 def test_query_device_without_network_prints_full_help(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """Show actionable discovery help instead of failing silently."""
+
     assert query_device_main([]) == 2
 
     output = capsys.readouterr().out

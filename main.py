@@ -1,24 +1,26 @@
-"""Run the Pfeiffer HiCube Neo snapshot relay.
+"""Run the synchronous Pfeiffer HiCube Neo snapshot relay.
 
 This module owns deployer settings, the fixed Grafana-visible InfluxDB schema,
-poll scheduling, one source reconnect and retry, lifetime failure accounting,
-signal handling, and cleanup. OPC UA protocol behavior stays in
-hicube_neo_client.py.
+monotonic polling, one immediate source reconnect and retry, cumulative failure
+accounting, signal handling, and cleanup. Device-specific OPC UA behavior stays
+in ``hicube_neo_client.py``.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import ipaddress
 import math
 import signal
 import sys
+import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any, Protocol
 
 import influxdb_client
@@ -56,32 +58,40 @@ INFLUX_FIELDS = (
 
 
 def _log_prefix() -> str:
+    """Return an aware UTC prefix for one operator log line."""
+
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def log(message: str) -> None:
+    """Write one informational line to Supervisor-managed stdout."""
+
     print(f"{_log_prefix()} {message}", flush=True)
 
 
 def log_warn(message: str) -> None:
+    """Write one warning line to Supervisor-managed stderr."""
+
     print(f"{_log_prefix()} WARNING {message}", file=sys.stderr, flush=True)
 
 
 def log_error(message: str) -> None:
+    """Write one error line to Supervisor-managed stderr."""
+
     print(f"{_log_prefix()} ERROR {message}", file=sys.stderr, flush=True)
 
 
 class ConfigurationError(ValueError):
-    """Raised when deployer settings or credentials are invalid."""
+    """Report invalid deployer settings or private InfluxDB configuration."""
 
 
 class EmptySampleError(ValueError):
-    """Raised when a normalized snapshot has no writable fields."""
+    """Report a normalized snapshot that contains no writable fields."""
 
 
 @dataclass(frozen=True)
 class AppSettings:
-    """Validated settings with the OPC UA target split into host and port."""
+    """Hold the three validated settings with the target split into host/port."""
 
     ip_address: str
     opc_ua_port: int
@@ -91,7 +101,7 @@ class AppSettings:
 
 @dataclass(frozen=True)
 class InfluxConfig:
-    """Validated private client options and the target organization and bucket."""
+    """Separate InfluxDB client options from the write organization and bucket."""
 
     client_options: dict[str, Any]
     org: str
@@ -99,24 +109,52 @@ class InfluxConfig:
 
 
 class SnapshotSource(Protocol):
-    """Connection and snapshot interface required from the source adapter."""
+    """Define the synchronous source lifecycle required by the collector.
+
+    Implementations keep one healthy connection open across snapshot cycles.
+    They expose normalized samples only after validating source quality, while
+    the collector owns reconnect policy and cumulative failure accounting.
+    """
 
     @property
-    def is_connected(self) -> bool: ...
+    def is_connected(self) -> bool:
+        """Return whether the source currently owns a usable connection."""
 
-    async def connect(self) -> None: ...
+        ...
 
-    async def read_sample(self) -> HiCubeNeoSample: ...
+    def connect(self) -> None:
+        """Open the source connection idempotently."""
 
-    async def close(self) -> None: ...
+        ...
+
+    def read_sample(self) -> HiCubeNeoSample:
+        """Read and normalize one current station snapshot."""
+
+        ...
+
+    def close(self) -> None:
+        """Release source resources idempotently."""
+
+        ...
 
 
 class RecordWriter(Protocol):
-    """Async boundary used by real and dry-run record writers."""
+    """Define the synchronous lifecycle shared by real and dry-run writers.
 
-    async def write(self, record: Mapping[str, Any]) -> bool: ...
+    ``write`` completes before the next snapshot can begin and distinguishes an
+    uploaded point from a validated dry-run record. ``close`` releases any
+    client resources owned by the implementation and must tolerate normal exit.
+    """
 
-    async def close(self) -> None: ...
+    def write(self, record: Mapping[str, Any]) -> bool:
+        """Process one mapped record and report whether it was uploaded."""
+
+        ...
+
+    def close(self) -> None:
+        """Release writer resources idempotently."""
+
+        ...
 
 
 def _number(
@@ -126,6 +164,8 @@ def _number(
     scope: str,
     positive: bool,
 ) -> float:
+    """Read one finite numeric setting with the requested sign constraint."""
+
     value = values.get(key)
     label = f"{scope}.{key}"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -140,6 +180,8 @@ def _number(
 
 
 def _string(values: Mapping[str, Any], key: str, *, scope: str) -> str:
+    """Read and trim one required nonempty string setting."""
+
     value = values.get(key)
     label = f"{scope}.{key}"
     if not isinstance(value, str) or not value.strip():
@@ -148,6 +190,8 @@ def _string(values: Mapping[str, Any], key: str, *, scope: str) -> str:
 
 
 def _parse_ip_address(value: str) -> tuple[str, int]:
+    """Parse an IP literal with an optional validated TCP port."""
+
     try:
         return str(ipaddress.ip_address(value)), OPC_UA_PORT
     except ValueError:
@@ -186,6 +230,8 @@ def _parse_ip_address(value: str) -> tuple[str, int]:
 
 
 def _read_toml(path: Path, *, label: str) -> dict[str, Any]:
+    """Load one TOML file and translate parser or filesystem errors."""
+
     try:
         with path.open("rb") as file:
             return tomllib.load(file)
@@ -223,7 +269,7 @@ def load_settings(path: str | Path) -> AppSettings:
 
 
 def load_influx_config(path: str | Path) -> InfluxConfig:
-    """Load private InfluxDB credentials without exposing credential values."""
+    """Load private InfluxDB credentials without exposing their values."""
 
     values = _read_toml(Path(path), label="InfluxDB credentials")
     table = values.get("influxdb")
@@ -263,40 +309,51 @@ def build_influx_record(sample: HiCubeNeoSample) -> dict[str, Any]:
 
 
 class InfluxDBWriter:
-    """Write snapshots synchronously in worker threads and own the client."""
+    """Own a synchronous InfluxDB client and confirm each completed write.
+
+    ``write`` returns only after the configured synchronous write API accepts
+    the request. The collector therefore never overlaps station snapshots or
+    ambiguously retries a write whose outcome is unknown.
+    """
 
     def __init__(self, config: InfluxConfig) -> None:
+        """Construct the client and its synchronous write API."""
+
         self._client = influxdb_client.InfluxDBClient(**config.client_options)
         self._write_api = self._client.write_api(write_options=SYNCHRONOUS)
         self.org = config.org
         self.bucket = config.bucket
 
-    async def write(self, record: Mapping[str, Any]) -> bool:
-        """Write one point and return only after InfluxDB accepts the request."""
+    def write(self, record: Mapping[str, Any]) -> bool:
+        """Write one point and return only after InfluxDB accepts it."""
 
-        await asyncio.to_thread(
-            self._write_api.write,
+        self._write_api.write(
             bucket=self.bucket,
             org=self.org,
             record=dict(record),
         )
         return True
 
-    async def close(self) -> None:
-        """Close the underlying InfluxDB client without blocking the event loop."""
+    def close(self) -> None:
+        """Close the underlying InfluxDB client."""
 
-        await asyncio.to_thread(self._client.close)
+        self._client.close()
 
 
 class DryRunWriter:
-    """Exercise record construction without credentials or external writes."""
+    """Exercise record construction without credentials or external writes.
 
-    async def write(self, record: Mapping[str, Any]) -> bool:
+    The writer accepts an already mapped record, reports that no upload took
+    place, and owns no external resource. Constructing it never reads the
+    private auth file or creates an InfluxDB client.
+    """
+
+    def write(self, record: Mapping[str, Any]) -> bool:
         """Mark a valid record as not uploaded without performing I/O."""
 
         return False
 
-    async def close(self) -> None:
+    def close(self) -> None:
         """Satisfy the writer lifecycle without owning a resource."""
 
         return None
@@ -310,7 +367,13 @@ def next_poll_deadline(*, previous: float, now: float, interval_s: float) -> flo
 
 
 class SnapshotCollector:
-    """Coordinate snapshot reads, writes, recovery, scheduling, and cleanup."""
+    """Coordinate synchronous reads, writes, recovery, scheduling, and cleanup.
+
+    A source operation gets one immediate reconnect and retry. Only an
+    unresolved cycle counts toward the lifetime threshold; successes do not
+    reset that count. Continuous operation schedules from monotonic cycle starts
+    and waits interruptibly on a ``threading.Event`` so cycles cannot overlap.
+    """
 
     def __init__(
         self,
@@ -320,52 +383,54 @@ class SnapshotCollector:
         *,
         exception_threshold: int = EXCEPTION_THRESHOLD,
     ) -> None:
+        """Bind validated settings to one source and one record writer."""
+
         self.settings = settings
         self.client = client
         self.writer = writer
         self.exception_threshold = exception_threshold
         self.lifetime_exception_count = 0
 
-    async def _read_with_recovery(self) -> HiCubeNeoSample:
+    def _read_with_recovery(self) -> HiCubeNeoSample:
         """Read once, then replace the connection and retry exactly once."""
 
         try:
             if not self.client.is_connected:
-                await self.client.connect()
-            return await self.client.read_sample()
+                self.client.connect()
+            return self.client.read_sample()
         except Exception as first_error:
             log_warn(
                 "Source read failed; replacing the connection before one retry: "
                 f"{type(first_error).__name__}: {first_error}"
             )
         try:
-            await self.client.close()
+            self.client.close()
         except Exception as close_error:
             log_warn(
                 "Source cleanup failed during recovery; continuing with the "
                 "replacement connection: "
                 f"{type(close_error).__name__}: {close_error}"
             )
-        await self.client.connect()
-        return await self.client.read_sample()
+        self.client.connect()
+        return self.client.read_sample()
 
-    async def poll_once(self, iteration: int) -> dict[str, Any]:
+    def poll_once(self, iteration: int) -> dict[str, Any]:
         """Read, map, and write one snapshot without failure accounting."""
 
-        sample = await self._read_with_recovery()
+        sample = self._read_with_recovery()
         record = build_influx_record(sample)
-        uploaded = await self.writer.write(record)
+        uploaded = self.writer.write(record)
         if uploaded:
             log(f"Iteration {iteration}: uploaded one snapshot")
         else:
             log(f"Iteration {iteration}: dry-run record, not uploaded: {record!r}")
         return record
 
-    async def run_cycle(self, iteration: int) -> bool:
+    def run_cycle(self, iteration: int) -> bool:
         """Run one continuous cycle and count an unresolved lifetime failure."""
 
         try:
-            await self.poll_once(iteration)
+            self.poll_once(iteration)
             return True
         except Exception as error:
             self.lifetime_exception_count += 1
@@ -379,39 +444,41 @@ class SnapshotCollector:
                 raise
             return False
 
-    async def run(self, *, once: bool, stop_event: asyncio.Event) -> None:
+    def run(
+        self,
+        *,
+        once: bool,
+        stop_event: threading.Event,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         """Run once or on monotonic deadlines, always closing owned resources."""
 
         try:
             if once:
-                await self.poll_once(1)
+                self.poll_once(1)
                 return
-            loop = asyncio.get_running_loop()
-            next_poll = loop.time()
+            next_poll = monotonic()
             iteration = 1
             while not stop_event.is_set():
-                await self.run_cycle(iteration)
+                self.run_cycle(iteration)
                 iteration += 1
-                now = loop.time()
+                now = monotonic()
                 next_poll = next_poll_deadline(
                     previous=next_poll,
                     now=now,
                     interval_s=self.settings.interval_s,
                 )
-                try:
-                    await asyncio.wait_for(stop_event.wait(), next_poll - now)
-                except TimeoutError:
-                    pass
+                stop_event.wait(max(0.0, next_poll - now))
         finally:
-            await self.close()
+            self.close()
 
-    async def close(self) -> None:
+    def close(self) -> None:
         """Close the source first and the writer even if source cleanup fails."""
 
         try:
-            await self.client.close()
+            self.client.close()
         finally:
-            await self.writer.close()
+            self.writer.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -424,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def run_application(
+def run_application(
     args: argparse.Namespace,
     *,
     client_factory: Callable[..., SnapshotSource] = HiCubeNeoClient,
@@ -444,20 +511,25 @@ async def run_application(
         else writer_factory(load_influx_config(AUTH_PATH))
     )
     collector = SnapshotCollector(settings, client, writer)
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    installed = []
+    stop_event = threading.Event()
+
+    def request_stop(_signal_number: int, _frame: FrameType | None) -> None:
+        """Translate SIGINT or SIGTERM into a graceful collector stop request."""
+
+        stop_event.set()
+
+    installed: list[tuple[signal.Signals, Any]] = []
     for signal_number in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(signal_number, stop_event.set)
-        except (NotImplementedError, RuntimeError):
+            previous_handler = signal.signal(signal_number, request_stop)
+        except (OSError, RuntimeError, ValueError):
             continue
-        installed.append(signal_number)
+        installed.append((signal_number, previous_handler))
     try:
-        await collector.run(once=args.once, stop_event=stop_event)
+        collector.run(once=args.once, stop_event=stop_event)
     finally:
-        for signal_number in installed:
-            loop.remove_signal_handler(signal_number)
+        for signal_number, previous_handler in installed:
+            signal.signal(signal_number, previous_handler)
     return 0
 
 
@@ -466,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
     try:
-        return asyncio.run(run_application(args))
+        return run_application(args)
     except ConfigurationError as error:
         log_error(f"Configuration error: {error}")
         return 2

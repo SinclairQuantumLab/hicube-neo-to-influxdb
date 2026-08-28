@@ -158,6 +158,13 @@ P1C1 fan-on configuration are not part of the schema. Runtime does not use
 Methods, writes, fuzzy browsing, hard-coded namespace indexes, or asyncua's
 automatic reconnection.
 
+On branch `sync-asyncua-wrapper`, runtime uses `asyncua.sync.Client`. The
+wrapper's `SyncNode.read_params()` call preserves the same explicit
+`ReadParameters`, one-service batch, DataValue quality, and timestamp request as
+the asynchronous baseline; no application coroutine or event loop remains.
+Network discovery uses bounded worker threads around this same synchronous
+client and retains network-address result order.
+
 After a failed source operation, runtime closes the existing session and makes
 one immediate reconnect/read attempt. The deployer-controlled `timeout_s`
 limits connection and OPC UA operations; there is no additional reconnect

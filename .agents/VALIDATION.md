@@ -230,6 +230,45 @@ uv run --no-sync python query_device.py 192.168.50.31/32
 - The actual subnet mask was not established, so no broader CIDR scan was run.
 - No telemetry Value, writable Value, or Method was requested.
 
+## 2026-08-28 synchronous-wrapper branch validation
+
+The completed asynchronous implementation was committed on `main` as
+`983ebec`, then branch `sync-asyncua-wrapper` was created from that exact
+baseline. Application acquisition, discovery, InfluxDB writing, scheduling,
+signals, and cleanup were reimplemented synchronously. The device adapter uses
+`asyncua.sync.Client`; no application coroutine or `asyncio` import remains.
+
+Current offline checks on the synchronous branch:
+
+- `uv run --no-sync pytest -q`: **53 passed**.
+- `uv run --no-sync ruff check . --exclude imaq-secret`: **all checks passed**.
+- `audit_relay.py TARGET --strict`: exited 1 solely because its generic recovery
+  policy warns about the intentional user-approved absence of
+  `reconnect_delay_s`. Every structure, interface, schema, lifecycle, README,
+  docstring, typing, and reusable-class documentation check passed.
+- Static search found no `async def`, `await`, `asyncio`, or asynchronous
+  `asyncua.Client` import in project Python files.
+- Characterization tests retain the exact measurement, tags, 16 field names and
+  types, collector UTC timestamp, three-setting contract, CLI, one immediate
+  reconnect/retry, cumulative failure threshold, monotonic no-overlap schedule,
+  cleanup order, dry-run isolation, custom-port handling, and ordered bounded
+  discovery behavior.
+
+Current live read-only checks on the synchronous branch:
+
+- `uv run --no-sync python main.py --settings settings.toml --once --dry-run`
+  exited 0, read all 17 mapped Values in one synchronous Read service, and
+  produced the documented two tags and 16 fields. The serial was verified but
+  is not reproduced in this validation record. No auth file was opened and no
+  InfluxDB point was uploaded.
+- `uv run --no-sync python query_device.py 192.168.50.31/32` exited 0 and
+  verified the known device through the PVViewer namespace and P1/TC 80 serial
+  read. No broader subnet was scanned.
+- The server revised asyncua's requested OPC UA session lifetime upward and the
+  library logged that negotiation. This session-lifetime notice is separate
+  from `settings.timeout_s`, which still bounds connection and request I/O.
+- No OPC UA Value write or Method call was issued in either check.
+
 Still not validated as of 2026-08-28:
 
 - The user initialized this workspace as a local Git repository on `main` and
