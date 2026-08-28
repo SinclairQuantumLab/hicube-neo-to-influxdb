@@ -21,11 +21,7 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     cd hicube-neo-to-influxdb
     ```
 
-    For an existing checkout that was cloned without submodules, run:
-
-    ```bash
-    git submodule update --init --recursive
-    ```
+    > **NOTE**: the `--recurse-submodules` option clones [`imaq-secret`](https://github.com/SinclairQuantumLab/imaq-secret.git) repo for the credential to access to our InfluxDB together at the right location in this repo.
 
 2. Install the project dependencies:
 
@@ -35,9 +31,7 @@ read-only: the app reads Values but never writes a Value or calls a Method.
 
 3. Create the local settings file.
 
-    Windows PowerShell:
-
-    ```powershell
+    ```
     cp settings.toml.template settings.toml
     ```
 
