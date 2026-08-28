@@ -60,12 +60,13 @@ All actions were browse/read only.
 
 ### Identified components and useful current-state nodes
 
-- `P1` reports electronic drive `TC 80`. Candidate telemetry includes parameter
+- `P1` is the HiPace turbo-pump channel and reports its integrated electronic
+  drive `TC 80`. Candidate telemetry includes parameter
   303 error code, 309 actual speed, 310 drive current, 313 drive voltage, 316
   drive power, 330 pump-bottom temperature, 311 operating hours, and 319 pump
   cycles.
-- `P2` reports `MVP030`. It exposes the analogous 303, 309, 310, 313, 316, 330,
-  and 311 parameters.
+- `P2` reports the separate `MVP030` pump. It exposes the analogous 303, 309,
+  310, 313, 316, 330, and 311 parameters.
 - `G1` reports `PKR 2x1 (CC)` and exposes `G1_pressure` with a valid OPC UA
   `EUInformation` value of `mbar`.
 - `P1C1` currently exposes only parameter 728, fan-on temperature.
@@ -90,9 +91,6 @@ All actions were browse/read only.
 
 ## Hypotheses not yet promoted to facts
 
-- `P1` is probably the HiPace turbo pump and `P2` the MVP 030 backing pump, based
-  on component names and values. Confirm against the station bill of materials or
-  component manuals before encoding those semantic roles.
 - The PVViewer namespace may be shared with other Pfeiffer products, but only
   this HiCube Neo tree has been observed. Do not advertise support for all
   PVViewer or Pfeiffer devices from this evidence.
@@ -106,6 +104,7 @@ NodeIds, and reads the following Values in one Read service with
 
 | Normalized attribute | Exact string identifier |
 | --- | --- |
+| `serial_number` | `P1_355_Serial No` |
 | `p1_error_code` | `P1_303_Error code` |
 | `p1_actual_speed_hz` | `P1_309_ActualSpd` |
 | `p1_drive_current_a` | `P1_310_DrvCurrent` |
@@ -123,11 +122,30 @@ NodeIds, and reads the following Values in one Read service with
 | `p2_pump_temperature_deg_c` | `P2_330_TempPump` |
 | `g1_pressure_mbar` | `G1_pressure` |
 
-P1/P2 actual speed and G1 pressure are core required Values. Other mapped
-Values may be omitted only when the server reports `BadNodeIdUnknown` or a Good
-DataValue contains no value; other non-Good quality fails the snapshot. Numeric
-physical quantities normalize to finite floats. Pump cycles normalize to an
-integer, accepting the integral floating-point representation observed live.
+The P1 serial number, P1/P2 actual speed, and G1 pressure are core required
+Values. Other mapped Values may be omitted only when the server reports
+`BadNodeIdUnknown` or a Good DataValue contains no value; other non-Good quality
+fails the snapshot. Numeric physical quantities normalize to finite floats.
+Pump cycles normalize to an integer, accepting the integral floating-point
+representation observed live.
+
+The observed server exposes no confirmed HiCube station-level serial-number
+node. Pfeiffer's TC 80 operating instructions define parameter 355 as the TC 80
+electronic drive unit's serial number; the HiPace 80 Neo instructions identify
+TC 80 as the turbo pump's integrated electronic drive and distinguish the drive
+and turbo-pump rating plates. `P1_355_Serial No` is therefore the P1/TC 80 drive
+serial, not a station serial or turbo-pump-body serial. It remains the stable
+station identity tag for schema compatibility and is read automatically rather
+than duplicated in deployment settings.
+
+Primary documentation:
+
+- Pfeiffer Vacuum, *TC 80 Electronic drive unit operating instructions*,
+  parameter set entry 355 (`Serial No`):
+  <https://www.pfeiffer-vacuum.com/api/empolis/resource/environment/project1_p/documents/pfeifferSharepointProd/62245-PT0659BEN_D.pdf>
+- Pfeiffer Vacuum, *HiPace 80 Neo with TC 80 operating instructions*, product
+  identification and rating-plate locations:
+  <https://www.pfeiffer-vacuum.com/global/assets/130721/1/Instruction%20Manual%20HiPace%2080%20Neo%20with%20TC%2080_EN_en.pdf>
 
 One batch becomes one station-wide InfluxDB point using a collector UTC
 timestamp taken after the Read. This is intentional because individual Values
@@ -139,3 +157,25 @@ The uncharacterized `P1_STATUS` and `P2_STATUS` Values and the writable
 P1C1 fan-on configuration are not part of the schema. Runtime does not use
 Methods, writes, fuzzy browsing, hard-coded namespace indexes, or asyncua's
 automatic reconnection.
+
+After a failed source operation, runtime closes the existing session and makes
+one immediate reconnect/read attempt. The deployer-controlled `timeout_s`
+limits connection and OPC UA operations; there is no additional reconnect
+delay.
+
+`settings.ip_address` accepts an IP literal and an optional TCP port. An omitted
+port uses 4840. IPv4 uses `ADDRESS:PORT`; IPv6 uses `[ADDRESS]:PORT` when a
+nondefault port is needed. The parsed address and port are passed separately to
+the source client before it constructs the OPC UA endpoint.
+
+## Network discovery contract
+
+`query_device.py` takes an explicit IPv4 or IPv6 CIDR and checks its hosts with
+bounded concurrency. It probes port 4840 by default; `--port` selects a
+nondefault port. Hosts with a closed selected port are omitted. For each
+open-port candidate, the client establishes an OPC UA session on that same
+port, resolves `urn:pvviewer:NodeOPCUA-Server`, and reads only
+`P1_355_Serial No`. A candidate is verified only when those checks succeed.
+
+Discovery is limited to 4,096 addresses. It does not browse the full address
+space, read telemetry, write Values, or call Methods.

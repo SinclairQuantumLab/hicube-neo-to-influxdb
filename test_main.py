@@ -1,3 +1,5 @@
+"""Test relay settings, Influx schema, recovery, scheduling, and cleanup offline."""
+
 import argparse
 import asyncio
 from datetime import UTC, datetime
@@ -16,7 +18,6 @@ from main import (
     InfluxConfig,
     InfluxDBWriter,
     SnapshotCollector,
-    SourceSettings,
     build_influx_record,
     load_influx_config,
     load_settings,
@@ -28,7 +29,7 @@ from main import (
 def sample(**overrides: Any) -> HiCubeNeoSample:
     values: dict[str, Any] = {
         "observed_at": datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
-        "device_id": "device-1",
+        "serial_number": "SN123456",
         "p1_error_code": "000000",
         "p1_actual_speed_hz": 1000.0,
         "p1_drive_current_a": 1.25,
@@ -50,27 +51,21 @@ def sample(**overrides: Any) -> HiCubeNeoSample:
     return HiCubeNeoSample(**values)
 
 
-def app_settings(*, threshold: int = 3, reconnect_delay_s: float = 0) -> AppSettings:
+def app_settings() -> AppSettings:
     return AppSettings(
-        measurement="HiCubeNeo",
+        ip_address="192.0.2.1",
+        opc_ua_port=4840,
         interval_s=30,
-        reconnect_delay_s=reconnect_delay_s,
-        exception_threshold=threshold,
-        auth_path=Path("auth.toml"),
-        source=SourceSettings(
-            endpoint="opc.tcp://device:4840",
-            device_id="station-1",
-            timeout_s=5,
-        ),
+        timeout_s=10,
     )
 
 
 def test_build_influx_record_maps_exact_station_schema() -> None:
-    record = build_influx_record(sample(), measurement="HiCubeNeo")
+    record = build_influx_record(sample())
 
     assert record == {
         "measurement": "HiCubeNeo",
-        "tags": {"source": "HiCube Neo", "Device ID": "device-1"},
+        "tags": {"source": "HiCube Neo", "Serial number": "SN123456"},
         "fields": {
             "P1 Error Code": "000000",
             "P1 Actual Speed[Hz]": 1000.0,
@@ -96,7 +91,6 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
 def test_build_influx_record_omits_missing_optional_fields() -> None:
     record = build_influx_record(
         sample(p1_drive_current_a=None, p1_error_code=None),
-        measurement="HiCubeNeo",
     )
 
     assert "P1 Drive Current[A]" not in record["fields"]
@@ -107,77 +101,90 @@ def test_build_influx_record_omits_missing_optional_fields() -> None:
 def test_build_influx_record_rejects_empty_or_naive_sample() -> None:
     empty = HiCubeNeoSample(
         observed_at=datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
-        device_id="device-1",
+        serial_number="SN123456",
     )
     with pytest.raises(EmptySampleError):
-        build_influx_record(empty, measurement="HiCubeNeo")
+        build_influx_record(empty)
 
     naive = sample(observed_at=datetime(2026, 1, 2, 3, 4))
     with pytest.raises(ValueError, match="timezone-aware"):
-        build_influx_record(naive, measurement="HiCubeNeo")
+        build_influx_record(naive)
 
 
-def test_load_settings_validates_source_and_resolves_auth_path(tmp_path: Path) -> None:
+def test_load_settings_accepts_only_deployment_values(tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         """
-measurement = "HiCubeNeo"
+ip_address = "192.0.2.1"
 interval_s = 30
-reconnect_delay_s = 10
-exception_threshold = 3
-auth_path = "private/auth.toml"
-
-[source]
-endpoint = "opc.tcp://192.0.2.1:4840"
-device_identifier = "station-1"
-timeout_s = 5
+timeout_s = 10
 """.strip(),
         encoding="utf-8",
     )
 
     settings = load_settings(settings_path)
 
-    assert settings.measurement == "HiCubeNeo"
-    assert settings.auth_path == (tmp_path / "private/auth.toml").resolve()
-    assert settings.source == SourceSettings(
-        endpoint="opc.tcp://192.0.2.1:4840",
-        device_id="station-1",
-        timeout_s=5,
+    assert settings == AppSettings(
+        ip_address="192.0.2.1",
+        opc_ua_port=4840,
+        interval_s=30,
+        timeout_s=10,
     )
 
 
 @pytest.mark.parametrize(
-    ("source_lines", "message"),
+    ("configured_address", "expected_address", "expected_port"),
     [
-        (
-            'endpoint = "http://device"\ndevice_identifier = "station"\ntimeout_s = 5',
-            "endpoint",
-        ),
-        (
-            'endpoint = "opc.tcp://device:4840"\ndevice_identifier = ""\ntimeout_s = 5',
-            "device_identifier",
-        ),
-        (
-            'endpoint = "opc.tcp://device:4840"\ndevice_identifier = "station"\ntimeout_s = true',
-            "timeout_s",
-        ),
+        ("192.0.2.1:3020", "192.0.2.1", 3020),
+        ("2001:db8::1", "2001:db8::1", 4840),
+        ("[2001:db8::1]:3020", "2001:db8::1", 3020),
     ],
 )
-def test_load_settings_rejects_invalid_source(
+def test_load_settings_accepts_optional_port(
     tmp_path: Path,
-    source_lines: str,
+    configured_address: str,
+    expected_address: str,
+    expected_port: int,
+) -> None:
+    settings_path = tmp_path / "settings.toml"
+    settings_path.write_text(
+        f"""
+ip_address = "{configured_address}"
+interval_s = 30
+timeout_s = 10
+""".strip(),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(settings_path)
+
+    assert settings.ip_address == expected_address
+    assert settings.opc_ua_port == expected_port
+
+
+@pytest.mark.parametrize(
+    ("ip_value", "message"),
+    [
+        ('"device.local"', "ip_address"),
+        ('"192.0.2.999"', "ip_address"),
+        ('"192.0.2.1:0"', "port"),
+        ('"192.0.2.1:65536"', "port"),
+        ('"192.0.2.1:not-a-port"', "port"),
+        ('"[2001:db8::1]"', "IPv6"),
+        ('""', "ip_address"),
+    ],
+)
+def test_load_settings_rejects_invalid_ip_address(
+    tmp_path: Path,
+    ip_value: str,
     message: str,
 ) -> None:
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
-measurement = "HiCubeNeo"
+ip_address = {ip_value}
 interval_s = 30
-reconnect_delay_s = 0
-exception_threshold = 3
-
-[source]
-{source_lines}
+timeout_s = 10
 """.strip(),
         encoding="utf-8",
     )
@@ -191,35 +198,23 @@ exception_threshold = 3
     [
         ("interval_s", "true", "interval_s"),
         ("interval_s", "0", "positive"),
-        ("reconnect_delay_s", "-1", "nonnegative"),
-        ("exception_threshold", "false", "positive integer"),
+        ("timeout_s", "0", "positive"),
     ],
 )
-def test_load_settings_rejects_invalid_common_numbers(
+def test_load_settings_rejects_invalid_number(
     tmp_path: Path,
     key: str,
     value: str,
     message: str,
 ) -> None:
-    common = {
-        "measurement": '"HiCubeNeo"',
-        "interval_s": "30",
-        "reconnect_delay_s": "0",
-        "exception_threshold": "3",
-    }
-    common[key] = value
+    numbers = {"interval_s": "30", "timeout_s": "10"}
+    numbers[key] = value
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
-measurement = {common['measurement']}
-interval_s = {common['interval_s']}
-reconnect_delay_s = {common['reconnect_delay_s']}
-exception_threshold = {common['exception_threshold']}
-
-[source]
-endpoint = "opc.tcp://device:4840"
-device_identifier = "station"
-timeout_s = 5
+ip_address = "192.0.2.1"
+interval_s = {numbers['interval_s']}
+timeout_s = {numbers['timeout_s']}
 """.strip(),
         encoding="utf-8",
     )
@@ -404,7 +399,12 @@ def test_lifetime_failures_do_not_reset_after_success() -> None:
             ]
         )
         writer = FakeWriter()
-        collector = SnapshotCollector(app_settings(threshold=2), client, writer)
+        collector = SnapshotCollector(
+            app_settings(),
+            client,
+            writer,
+            exception_threshold=2,
+        )
 
         assert await collector.run_cycle(1) is False
         assert collector.lifetime_exception_count == 1
@@ -436,7 +436,12 @@ def test_writer_failure_counts_toward_lifetime_threshold() -> None:
     async def run() -> None:
         client = FakeClient([sample(), sample()])
         writer = FakeWriter(error=RuntimeError("write failed"))
-        collector = SnapshotCollector(app_settings(threshold=2), client, writer)
+        collector = SnapshotCollector(
+            app_settings(),
+            client,
+            writer,
+            exception_threshold=2,
+        )
 
         assert await collector.run_cycle(1) is False
         with pytest.raises(RuntimeError, match="write failed"):
@@ -471,22 +476,20 @@ def test_dry_run_does_not_construct_influx_writer_or_read_auth(
         settings_path = tmp_path / "settings.toml"
         settings_path.write_text(
             """
-measurement = "HiCubeNeo"
+ip_address = "192.0.2.1"
 interval_s = 30
-reconnect_delay_s = 0
-exception_threshold = 3
-auth_path = "missing-auth.toml"
-
-[source]
-endpoint = "opc.tcp://device:4840"
-device_identifier = "station-1"
-timeout_s = 5
+timeout_s = 10
 """.strip(),
             encoding="utf-8",
         )
         fake_client = FakeClient([sample()])
 
-        def client_factory(**_: Any) -> FakeClient:
+        def client_factory(**kwargs: Any) -> FakeClient:
+            assert kwargs == {
+                "ip_address": "192.0.2.1",
+                "port": 4840,
+                "timeout_s": 10.0,
+            }
             return fake_client
 
         def writer_factory(_: Any) -> FakeWriter:

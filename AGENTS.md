@@ -27,7 +27,9 @@ explicitly authorizes that external action after reviewing a current dry-run.
   NodeIds, read quality, protocol parsing, and normalized snapshots.
 - `main.py` is the source of truth for settings, acquisition policy, InfluxDB
   record names, failure accounting, CLI behavior, signals, and cleanup.
-- `discover_opcua.py` is an investigation utility, not a runtime dependency.
+- `query_device.py` is a thin read-only discovery CLI over
+  `HiCubeNeoClient.discover_devices()`; keep scan and protocol behavior in the
+  client module.
 - Startup wrappers execute the prepared `.venv` interpreter and must not run
   dependency resolution during a restart.
 
@@ -38,6 +40,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
   `imaq-secret` submodule. Never print or commit credential values.
 - Keep source-facing attributes in `snake_case` and map them to documented,
   human-readable InfluxDB names only in `main.py`.
+- Keep `settings.toml` limited to `ip_address`, `interval_s`, and `timeout_s`.
+  `ip_address` accepts an IP literal with an optional port; omitted ports use
+  4840. The measurement, recovery policy, and credential path are deliberate
+  application constants.
 - Preserve measurement, tag, field, timestamp, and CLI compatibility unless a
   migration is explicitly requested.
 - One unresolved source failure receives one reconnect and retry. Lifetime
@@ -47,6 +53,11 @@ explicitly authorizes that external action after reviewing a current dry-run.
   stdout/stderr logs. Protocol notes are enabled.
 - Do not add unverified P1/P2 semantic roles, P1C1 configuration values, or the
   uncharacterized `P1_STATUS`/`P2_STATUS` nodes to the schema.
+- Keep `README.md` as a self-contained operator manual. Reconcile every CLI,
+  setting, schema, timestamp, recovery, startup, Supervisor, credential-path,
+  and validation claim with the finished repository. Put implementation and
+  contributor-only material, when useful, under one final exact
+  `## Developer's note` heading.
 
 ## Verification
 

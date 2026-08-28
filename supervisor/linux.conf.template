@@ -1,17 +1,20 @@
-; Copy into /etc/supervisor/conf.d after replacing USERNAME.
+; Copy to
+; $HOME/Projects/supervisor/conf.d/hicube-neo-to-influxdb.conf.
+; The relay checkout is expected at
+; $HOME/Projects/hicube-neo-to-influxdb.
 [program:hicube-neo-to-influxdb]
-command=/usr/bin/env bash /home/USERNAME/Projects/hicube-neo-to-influxdb/Startup_bash
-directory=/home/USERNAME/Projects/hicube-neo-to-influxdb
-user=USERNAME
+command=/usr/bin/env bash "%(ENV_HOME)s/Projects/hicube-neo-to-influxdb/Startup_bash"
+directory=%(ENV_HOME)s/Projects/hicube-neo-to-influxdb
+process_name=%(program_name)s
 autostart=false
 startsecs=5
 startretries=5
 autorestart=unexpected
 stopasgroup=true
 killasgroup=true
-stdout_logfile=/var/log/supervisor/hicube-neo-to-influxdb_out.log
+stdout_logfile=%(here)s/logs/%(program_name)s_out.log
 stdout_logfile_maxbytes=2MB
 stdout_logfile_backups=2
-stderr_logfile=/var/log/supervisor/hicube-neo-to-influxdb_err.log
+stderr_logfile=%(here)s/logs/%(program_name)s_err.log
 stderr_logfile_maxbytes=5MB
 stderr_logfile_backups=2
