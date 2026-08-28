@@ -29,43 +29,20 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     uv sync
     ```
 
-3. Create the local settings file.
+3. Create and edit a `settings.toml` file from `settings.toml.template` template. 
 
     ```
     cp settings.toml.template settings.toml
     ```
-
-    Edit `settings.toml` and enter the HiCube Neo hostname or IP address as
-    `host`. Do not include `opc.tcp://`. Add the separate optional `port`
-    setting only when the device does not use port 4840. The template comments
-    describe the supported settings.
-
-4. Optional: if the IP address is unknown, scan an authorized local network and
-   use the address reported for the verified candidate:
+    
+    If the IP address is unknown, try running the `query_device.py` script and scan pumping stations in the specified network range:
 
     ```bash
     uv run python query_device.py 192.0.2.0/24
     ```
 
-5. Optional: if Supervisor is already installed, copy the ready-to-use
-   configuration for the host into its `conf.d` directory.
+5. Optional: to register to `supervisor`, use the `conf.d` template files in `supervisor` folder depending on the OS.
 
-    Windows PowerShell:
-
-    ```powershell
-    Copy-Item .\supervisor\hicube-neo-to-influxdb.windows.conf "$HOME\Projects\supervisor\conf.d\hicube-neo-to-influxdb.conf"
-    ```
-
-    Linux:
-
-    ```bash
-    cp supervisor/hicube-neo-to-influxdb.linux.conf "$HOME/Projects/supervisor/conf.d/hicube-neo-to-influxdb.conf"
-    ```
-
-    Both configurations expect this repository at
-    `$HOME/Projects/hicube-neo-to-influxdb`, use the prepared `.venv`, and ship
-    with `autostart=false`. Their startup wrappers are `Startup.ps1` and
-    `Startup.sh`.
 
 ## Usage
 
