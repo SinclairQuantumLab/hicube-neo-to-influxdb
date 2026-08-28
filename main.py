@@ -306,7 +306,6 @@ def build_influx_record(sample: HiCubeNeoSample) -> dict[str, Any]:
     return {
         "measurement": MEASUREMENT,
         "tags": {
-            "source": "HiCube Neo",
             "Serial number": sample.serial_number,
         },
         "fields": fields,

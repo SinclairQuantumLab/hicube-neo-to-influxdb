@@ -98,8 +98,8 @@ When no port is present, the relay uses 4840. Use `192.168.1.35:3020` for a
 nondefault IPv4 port. A bare IPv6 address uses 4840; use
 `[2001:db8::1]:3020` to select a port for IPv6.
 
-The measurement, source tag, failure threshold, recovery policy, and credential
-path are fixed for this HiCube Neo app. There is no `[source]` table and no
+The measurement, failure threshold, recovery policy, and credential path are
+fixed for this HiCube Neo app. There is no `[source]` table and no
 `measurement`, `device_identifier`, or `reconnect_delay_s` setting. The device
 identifier is read from the P1/TC 80 electronic-drive serial node.
 
@@ -168,8 +168,7 @@ Every successful batch read becomes one point with this fixed schema:
 
 | Kind | Exact InfluxDB name | Type or value |
 | --- | --- | --- |
-| Measurement | `HiCubeNeo` | fixed |
-| Tag | `source` | `HiCube Neo` |
+| Measurement | `pfeiffer_hicube_neo` | fixed |
 | Tag | `Serial number` | P1/TC 80 electronic-drive serial from `P1_355_Serial No` |
 | Field | `P1 Error Code` | string |
 | Field | `P1 Actual Speed[Hz]` | float |
@@ -186,7 +185,10 @@ Every successful batch read becomes one point with this fixed schema:
 | Field | `P2 Drive Voltage[V]` | float |
 | Field | `P2 Drive Power[W]` | float |
 | Field | `P2 Pump Temperature[degC]` | float |
-| Field | `G1 Pressure[mbar]` | float |
+| Field | `G1 Pressure[Torr]` | float |
+
+PVViewer supplies `G1_pressure` in mbar. The relay converts that value to Torr
+when it builds the InfluxDB record.
 
 The point time is the collector's aware UTC time taken immediately after the
 single OPC UA batch read. Individual PVViewer Values can have different source
@@ -327,15 +329,16 @@ change and should be done only on the intended host.
 ## Validation status
 
 On 2026-08-28, a read-only `/32` discovery verified the configured HiCube Neo,
-and `--once --dry-run` returned all documented fields using `interval_s = 30`
-and `timeout_s = 10`. The P1 serial was redacted from the validation record. No
-OPC UA Value write or Method call was made.
+and `--once --dry-run` returned all fields in the then-current `HiCubeNeo`
+schema using `interval_s = 30` and `timeout_s = 10`. The P1 serial was redacted
+from the validation record. No OPC UA Value write or Method call was made.
 
 After a fresh dry-run and explicit authorization on the same date, one snapshot
-was uploaded and queried back. The returned point used measurement `HiCubeNeo`,
-both documented tags, exactly 16 fields with their documented types, and the
-collector's UTC timestamp. The serial tag was verified as nonempty but its value
-was not recorded. Supervisor was not started as part of this check.
+was uploaded and queried back. That historical point used measurement
+`HiCubeNeo`, tags `source` and `Serial number`, and field
+`G1 Pressure[mbar]`. The current `pfeiffer_hicube_neo` schema with its sole
+`Serial number` tag and `G1 Pressure[Torr]` field has not been uploaded. The
+serial value was not recorded. Supervisor was not started as part of this check.
 
 The following have not been validated for this project: signed or encrypted OPC
 UA, Supervisor installation or restart behavior, and a broader subnet scan.

@@ -394,3 +394,26 @@ Current offline validation:
 No live HiCube read, new-schema dry-run, InfluxDB upload/query, or Supervisor
 activation was performed for this schema change. A current dry-run is the next
 safe operational check; any upload still requires separate explicit approval.
+
+## 2026-08-28 constant source-tag removal
+
+At the user's explicit review, the constant `source=HiCube Neo` tag was removed
+from the new `pfeiffer_hicube_neo` schema. The measurement already identifies
+the device class, while the retained device-read `Serial number` tag identifies
+the P1/TC 80 instance. This keeps the dedicated single-device schema minimal.
+
+Historical `HiCubeNeo` points and their `source` tag are unchanged. A query that
+filters the new measurement by `source` must be updated to use the measurement
+and, when device identity matters, `Serial number`. The new measurement remains
+unuploaded; this change has only offline validation so far.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **55 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- The strict skill audit reports the absent common `source` tag as informational.
+  Its nonzero result comes from the intentional missing reconnect delay and
+  pre-existing README checkout/startup/Supervisor warnings.
+
+No live HiCube read, InfluxDB upload/query, or Supervisor action was performed.

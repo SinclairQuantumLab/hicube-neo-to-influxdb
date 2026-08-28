@@ -90,7 +90,7 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
 
     assert record == {
         "measurement": "pfeiffer_hicube_neo",
-        "tags": {"source": "HiCube Neo", "Serial number": "SN123456"},
+        "tags": {"Serial number": "SN123456"},
         "fields": {
             "P1 Error Code": "000000",
             "P1 Actual Speed[Hz]": 1000.0,
