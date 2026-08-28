@@ -59,8 +59,8 @@ def app_settings() -> AppSettings:
     """Return one representative validated settings object."""
 
     return AppSettings(
-        ip_address="192.0.2.1",
-        opc_ua_port=4840,
+        host="192.0.2.1",
+        port=4840,
         interval_s=30,
         timeout_s=10,
     )
@@ -150,12 +150,12 @@ def test_build_influx_record_rejects_empty_or_naive_sample() -> None:
 
 
 def test_load_settings_accepts_only_deployment_values(tmp_path: Path) -> None:
-    """Load the three-setting contract and apply the default OPC UA port."""
+    """Load the required settings and apply the default OPC UA port."""
 
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         """
-ip_address = "192.0.2.1"
+host = "192.0.2.1"
 interval_s = 30
 timeout_s = 10
 """.strip(),
@@ -165,8 +165,8 @@ timeout_s = 10
     settings = load_settings(settings_path)
 
     assert settings == AppSettings(
-        ip_address="192.0.2.1",
-        opc_ua_port=4840,
+        host="192.0.2.1",
+        port=4840,
         interval_s=30,
         timeout_s=10,
     )
@@ -179,32 +179,31 @@ def test_settings_template_is_valid_toml() -> None:
         values = tomllib.load(file)
 
     assert values == {
-        "ip_address": "<IP_ADDRESS>[:<PORT_NUM>]",
+        "host": "<HOST>",
         "interval_s": 1,
         "timeout_s": 1,
     }
 
 
 @pytest.mark.parametrize(
-    ("configured_address", "expected_address", "expected_port"),
+    ("configured_host", "expected_host"),
     [
-        ("192.0.2.1:3020", "192.0.2.1", 3020),
-        ("2001:db8::1", "2001:db8::1", 4840),
-        ("[2001:db8::1]:3020", "2001:db8::1", 3020),
+        ("192.0.2.1", "192.0.2.1"),
+        ("2001:0db8::1", "2001:db8::1"),
+        ("hicube-neo.local", "hicube-neo.local"),
     ],
 )
-def test_load_settings_accepts_optional_port(
+def test_load_settings_accepts_hostname_or_ip_literal(
     tmp_path: Path,
-    configured_address: str,
-    expected_address: str,
-    expected_port: int,
+    configured_host: str,
+    expected_host: str,
 ) -> None:
-    """Parse supported IPv4 and IPv6 address/port spellings."""
+    """Accept a hostname, IPv4 literal, or bare IPv6 literal as the host."""
 
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
-ip_address = "{configured_address}"
+host = "{configured_host}"
 interval_s = 30
 timeout_s = 10
 """.strip(),
@@ -213,33 +212,51 @@ timeout_s = 10
 
     settings = load_settings(settings_path)
 
-    assert settings.ip_address == expected_address
-    assert settings.opc_ua_port == expected_port
+    assert settings.host == expected_host
+    assert settings.port == 4840
+
+
+def test_load_settings_accepts_optional_port(tmp_path: Path) -> None:
+    """Use an explicit validated port instead of the OPC UA default."""
+
+    settings_path = tmp_path / "settings.toml"
+    settings_path.write_text(
+        """
+host = "hicube-neo.local"
+port = 3020
+interval_s = 30
+timeout_s = 10
+""".strip(),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(settings_path)
+
+    assert settings.host == "hicube-neo.local"
+    assert settings.port == 3020
 
 
 @pytest.mark.parametrize(
-    ("ip_value", "message"),
+    ("host_value", "message"),
     [
-        ('"device.local"', "ip_address"),
-        ('"192.0.2.999"', "ip_address"),
-        ('"192.0.2.1:0"', "port"),
-        ('"192.0.2.1:65536"', "port"),
-        ('"192.0.2.1:not-a-port"', "port"),
-        ('"[2001:db8::1]"', "IPv6"),
-        ('""', "ip_address"),
+        ('"opc.tcp://192.0.2.1"', "host"),
+        ('"device.local:3020"', "settings.port"),
+        ('"[2001:db8::1]"', "host"),
+        ('"bad host"', "hostname"),
+        ('""', "host"),
     ],
 )
-def test_load_settings_rejects_invalid_ip_address(
+def test_load_settings_rejects_invalid_host(
     tmp_path: Path,
-    ip_value: str,
+    host_value: str,
     message: str,
 ) -> None:
-    """Reject hostnames, malformed IP literals, and invalid port syntax."""
+    """Reject schemes, embedded ports, brackets, and malformed hostnames."""
 
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
-ip_address = {ip_value}
+host = {host_value}
 interval_s = 30
 timeout_s = 10
 """.strip(),
@@ -247,6 +264,46 @@ timeout_s = 10
     )
 
     with pytest.raises(ConfigurationError, match=message):
+        load_settings(settings_path)
+
+
+def test_load_settings_rejects_legacy_ip_address_key(tmp_path: Path) -> None:
+    """Require the new host key instead of silently accepting the old contract."""
+
+    settings_path = tmp_path / "settings.toml"
+    settings_path.write_text(
+        """
+ip_address = "192.0.2.1"
+interval_s = 30
+timeout_s = 10
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="ip_address"):
+        load_settings(settings_path)
+
+
+@pytest.mark.parametrize("port_value", [True, 0, 65536, 4840.0, "4840"])
+def test_load_settings_rejects_invalid_port(
+    tmp_path: Path,
+    port_value: object,
+) -> None:
+    """Require an integer TCP port in the valid range when one is supplied."""
+
+    rendered_port = str(port_value).lower() if isinstance(port_value, bool) else repr(port_value)
+    settings_path = tmp_path / "settings.toml"
+    settings_path.write_text(
+        f"""
+host = "192.0.2.1"
+port = {rendered_port}
+interval_s = 30
+timeout_s = 10
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="port"):
         load_settings(settings_path)
 
 
@@ -271,7 +328,7 @@ def test_load_settings_rejects_invalid_number(
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         f"""
-ip_address = "192.0.2.1"
+host = "192.0.2.1"
 interval_s = {numbers['interval_s']}
 timeout_s = {numbers['timeout_s']}
 """.strip(),
@@ -585,7 +642,7 @@ def test_dry_run_does_not_construct_influx_writer_or_read_auth(
     settings_path = tmp_path / "settings.toml"
     settings_path.write_text(
         """
-ip_address = "192.0.2.1"
+host = "192.0.2.1"
 interval_s = 30
 timeout_s = 10
 """.strip(),
@@ -597,7 +654,7 @@ timeout_s = 10
         """Validate source construction and return the fake source."""
 
         assert kwargs == {
-            "ip_address": "192.0.2.1",
+            "host": "192.0.2.1",
             "port": 4840,
             "timeout_s": 10.0,
         }

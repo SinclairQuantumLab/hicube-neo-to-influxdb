@@ -237,6 +237,10 @@ class HiCubeNeoClient:
     the completed snapshot with the collector clock. ``close`` is idempotent
     and also stops the synchronous wrapper's private event-loop thread.
 
+    Construction accepts one bare hostname or IP literal, a separately
+    validated TCP port, and an operation timeout without opening the network.
+    IPv6 hosts are bracketed only while building the OPC UA endpoint.
+
     The class does not browse for approximate matches, enable asyncua automatic
     reconnection, write Values, or call Methods. Callers own recovery and may
     replace a failed instance connection once before counting a failure.
@@ -245,7 +249,7 @@ class HiCubeNeoClient:
     def __init__(
         self,
         *,
-        ip_address: str,
+        host: str,
         timeout_s: float,
         port: int = OPC_UA_PORT,
         client_factory: Callable[..., Any] = Client,
@@ -253,9 +257,9 @@ class HiCubeNeoClient:
     ) -> None:
         """Configure an endpoint without opening a network connection."""
 
-        host = f"[{ip_address}]" if ":" in ip_address else ip_address
+        endpoint_host = f"[{host}]" if ":" in host else host
         self.port = _validate_port(port)
-        self.endpoint = f"opc.tcp://{host}:{self.port}"
+        self.endpoint = f"opc.tcp://{endpoint_host}:{self.port}"
         self.timeout_s = timeout_s
         self._client_factory = client_factory
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -308,7 +312,7 @@ class HiCubeNeoClient:
             if not tcp_probe(ip_address, port, timeout_s):
                 return None
             client = cls(
-                ip_address=ip_address,
+                host=ip_address,
                 port=port,
                 timeout_s=timeout_s,
                 client_factory=client_factory,

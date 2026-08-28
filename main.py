@@ -91,10 +91,10 @@ class EmptySampleError(ValueError):
 
 @dataclass(frozen=True)
 class AppSettings:
-    """Hold the three validated settings with the target split into host/port."""
+    """Hold the validated source target, polling interval, and timeout."""
 
-    ip_address: str
-    opc_ua_port: int
+    host: str
+    port: int
     interval_s: float
     timeout_s: float
 
@@ -189,44 +189,50 @@ def _string(values: Mapping[str, Any], key: str, *, scope: str) -> str:
     return value.strip()
 
 
-def _parse_ip_address(value: str) -> tuple[str, int]:
-    """Parse an IP literal with an optional validated TCP port."""
+def _validate_host(value: str) -> str:
+    """Validate a bare hostname or IP literal without an embedded port."""
 
+    if "://" in value or any(character in value for character in "/?#@[]"):
+        raise ConfigurationError(
+            "settings.host must be a hostname or IP address without a scheme or port"
+        )
     try:
-        return str(ipaddress.ip_address(value)), OPC_UA_PORT
+        return str(ipaddress.ip_address(value))
     except ValueError:
-        pass
-
-    if value.startswith("["):
-        closing_bracket = value.find("]")
-        port_separator = value[closing_bracket + 1 : closing_bracket + 2]
-        if closing_bracket < 0 or port_separator != ":":
+        if ":" in value:
             raise ConfigurationError(
-                "settings.ip_address must use [IPv6_ADDRESS]:PORT"
-            )
-        address_text = value[1:closing_bracket]
-        port_text = value[closing_bracket + 2 :]
-    elif value.count(":") == 1:
-        address_text, port_text = value.rsplit(":", 1)
-    else:
-        raise ConfigurationError(
-            "settings.ip_address must be an IP address, optionally followed by :PORT"
-        )
+                "settings.host must not include a port; use settings.port"
+            ) from None
 
     try:
-        parsed_address = ipaddress.ip_address(address_text)
-    except ValueError as error:
-        raise ConfigurationError(
-            f"settings.ip_address contains an invalid IP address: {error}"
-        ) from error
-    if not port_text.isascii() or not port_text.isdecimal():
-        raise ConfigurationError("settings.ip_address port must be an integer")
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        raise ConfigurationError(
-            "settings.ip_address port must be between 1 and 65535"
+        ascii_host = value.encode("idna").decode("ascii")
+    except UnicodeError as error:
+        raise ConfigurationError("settings.host is not a valid hostname") from error
+    labels = ascii_host.removesuffix(".").split(".")
+    if (
+        len(ascii_host) > 253
+        or any(
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or any(not (character.isalnum() or character == "-") for character in label)
+            for label in labels
         )
-    return str(parsed_address), port
+    ):
+        raise ConfigurationError("settings.host is not a valid hostname")
+    return ascii_host
+
+
+def _port(values: Mapping[str, Any]) -> int:
+    """Read an optional TCP port, defaulting to the OPC UA standard port."""
+
+    value = values.get("port", OPC_UA_PORT)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigurationError("settings.port must be an integer")
+    if not 1 <= value <= 65535:
+        raise ConfigurationError("settings.port must be between 1 and 65535")
+    return value
 
 
 def _read_toml(path: Path, *, label: str) -> dict[str, Any]:
@@ -242,17 +248,18 @@ def _read_toml(path: Path, *, label: str) -> dict[str, Any]:
 
 
 def load_settings(path: str | Path) -> AppSettings:
-    """Load and validate the three deployer-controlled settings."""
+    """Load the host, optional port, polling interval, and timeout."""
 
     settings_path = Path(path).expanduser().resolve()
     values = _read_toml(settings_path, label="settings")
-
-    configured_ip = _string(values, "ip_address", scope="settings")
-    ip_address, opc_ua_port = _parse_ip_address(configured_ip)
+    unsupported = sorted(values.keys() - {"host", "port", "interval_s", "timeout_s"})
+    if unsupported:
+        names = ", ".join(unsupported)
+        raise ConfigurationError(f"settings contains unsupported setting(s): {names}")
 
     return AppSettings(
-        ip_address=ip_address,
-        opc_ua_port=opc_ua_port,
+        host=_validate_host(_string(values, "host", scope="settings")),
+        port=_port(values),
         interval_s=_number(
             values,
             "interval_s",
@@ -506,8 +513,8 @@ def run_application(
 
     settings = load_settings(args.settings)
     client = client_factory(
-        ip_address=settings.ip_address,
-        port=settings.opc_ua_port,
+        host=settings.host,
+        port=settings.port,
         timeout_s=settings.timeout_s,
     )
     writer: RecordWriter = (

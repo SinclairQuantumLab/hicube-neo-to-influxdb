@@ -1,6 +1,8 @@
-# HiCube Neo IP address. Do not include the opc.tcp:// scheme.
-# Add :PORT only for a nondefault port, e.g. "192.168.1.20:3020".
-ip_address = "<IP_ADDRESS>[:<PORT_NUM>]" # e.g. "192.168.1.20"
+# HiCube Neo hostname or IP address. Do not include the opc.tcp:// scheme.
+host = "<HOST>" # e.g. "192.168.1.20" or "hicube-neo.local"
+
+# Optional OPC UA TCP port. Omit this setting to use 4840.
+# port = 3020
 
 # Seconds between polling-cycle start times.
 interval_s = 1

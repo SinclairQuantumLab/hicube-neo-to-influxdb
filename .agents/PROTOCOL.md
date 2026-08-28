@@ -175,10 +175,10 @@ one immediate reconnect/read attempt. The deployer-controlled `timeout_s`
 limits connection and OPC UA operations; there is no additional reconnect
 delay.
 
-`settings.ip_address` accepts an IP literal and an optional TCP port. An omitted
-port uses 4840. IPv4 uses `ADDRESS:PORT`; IPv6 uses `[ADDRESS]:PORT` when a
-nondefault port is needed. The parsed address and port are passed separately to
-the source client before it constructs the OPC UA endpoint.
+`settings.host` accepts a hostname, IPv4 literal, or bare IPv6 literal without a
+scheme or embedded port. The separate optional integer `settings.port` defaults
+to 4840. The validated host and port are passed separately to the source client,
+which brackets IPv6 only when it constructs the OPC UA endpoint.
 
 ## Network discovery contract
 

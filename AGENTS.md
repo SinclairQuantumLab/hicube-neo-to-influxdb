@@ -40,10 +40,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
   `imaq-secret` submodule. Never print or commit credential values.
 - Keep source-facing attributes in `snake_case` and map them to documented,
   human-readable InfluxDB names only in `main.py`.
-- Keep `settings.toml` limited to `ip_address`, `interval_s`, and `timeout_s`.
-  `ip_address` accepts an IP literal with an optional port; omitted ports use
-  4840. The measurement, recovery policy, and credential path are deliberate
-  application constants.
+- Keep `settings.toml` limited to `host`, optional `port`, `interval_s`, and
+  `timeout_s`. `host` accepts a hostname or IP literal without a scheme or
+  embedded port; omitted ports use 4840. The measurement, recovery policy, and
+  credential path are deliberate application constants.
 - Preserve measurement, tag, field, timestamp, and CLI compatibility unless a
   migration is explicitly requested.
 - One unresolved source failure receives one reconnect and retry. Lifetime

@@ -454,3 +454,29 @@ Current offline checks:
 
 No live device read, InfluxDB upload/query, Supervisor action, remote creation,
 or Git push was performed.
+
+## 2026-08-28 host and optional-port settings migration
+
+At the user's direction, the combined `ip_address = "IP[:PORT]"` setting was
+replaced by required `host` and optional integer `port` settings. `port` defaults
+to 4840 when omitted. `host` accepts a hostname, IPv4 literal, or bare IPv6
+literal and rejects schemes, brackets, and embedded ports. Endpoint construction
+brackets IPv6 only at the OPC UA boundary.
+
+`AppSettings` and `HiCubeNeoClient` now carry `host` and `port` explicitly. The
+network-discovery model retains `ip_address` because its CIDR scan results are
+actual IP addresses. The ignored deployment `settings.toml` was migrated without
+changing its target and loaded successfully with the default port; no device
+connection was opened during that check.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **61 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- The strict audit retains the intentional reconnect-delay warning and the two
+  previously classified README heading heuristics. Structure, interfaces,
+  lifecycle, documentation, typing, startup, and Supervisor signals pass.
+- `git diff --check`: passed.
+
+No live HiCube read, InfluxDB upload/query, or Supervisor action was performed.

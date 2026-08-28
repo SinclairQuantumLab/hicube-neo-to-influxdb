@@ -41,9 +41,10 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     cp settings.toml.template settings.toml
     ```
 
-    Edit `settings.toml` and enter the HiCube Neo IP address. Do not include
-    `opc.tcp://`; append `:PORT` only when the device does not use port 4840.
-    The template comments describe the three supported settings.
+    Edit `settings.toml` and enter the HiCube Neo hostname or IP address as
+    `host`. Do not include `opc.tcp://`. Add the separate optional `port`
+    setting only when the device does not use port 4840. The template comments
+    describe the supported settings.
 
 4. Optional: if the IP address is unknown, scan an authorized local network and
    use the address reported for the verified candidate:
@@ -149,8 +150,8 @@ serial number.
 - If discovery finds no verified candidate, confirm the device and PVViewer OPC
   UA server are on, the network reaches the device, and the selected port is
   allowed.
-- If settings validation fails, keep `settings.toml` limited to `ip_address`,
-  `interval_s`, and `timeout_s`, following `settings.toml.template`.
+- If settings validation fails, keep `settings.toml` limited to `host`, optional
+  `port`, `interval_s`, and `timeout_s`, following `settings.toml.template`.
 - If reads time out, increase `timeout_s`; changing `interval_s` does not change
   request timeouts.
 - If uploads fail, verify the private InfluxDB configuration and return to

@@ -193,7 +193,7 @@ def test_connect_resolves_namespace_uri_and_read_uses_one_batch() -> None:
     fake = FakeSyncUAClient(values=good_values(), namespace_index=7)
     observed_at = datetime(2026, 8, 28, 4, 5, 6, tzinfo=UTC)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=4.5,
         client_factory=make_factory(fake),
         clock=lambda: observed_at,
@@ -228,21 +228,22 @@ def test_connect_resolves_namespace_uri_and_read_uses_one_batch() -> None:
 
 
 @pytest.mark.parametrize(
-    ("ip_address", "port", "endpoint"),
+    ("host", "port", "endpoint"),
     [
         ("192.0.2.1", 3020, "opc.tcp://192.0.2.1:3020"),
+        ("hicube-neo.local", 4840, "opc.tcp://hicube-neo.local:4840"),
         ("2001:db8::1", 3020, "opc.tcp://[2001:db8::1]:3020"),
     ],
 )
 def test_client_builds_endpoint_with_configured_port(
-    ip_address: str,
+    host: str,
     port: int,
     endpoint: str,
 ) -> None:
-    """Carry validated IPv4 and IPv6 custom ports into the OPC UA endpoint."""
+    """Build endpoints from hostname, IPv4, or IPv6 plus a separate port."""
 
     client = HiCubeNeoClient(
-        ip_address=ip_address,
+        host=host,
         port=port,
         timeout_s=5,
     )
@@ -260,7 +261,7 @@ def test_bad_required_node_fails_the_snapshot() -> None:
     )
     fake = FakeSyncUAClient(values=values)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -280,7 +281,7 @@ def test_missing_optional_node_is_omitted() -> None:
     )
     fake = FakeSyncUAClient(values=values)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -307,7 +308,7 @@ def test_good_null_value_obeys_required_policy(
     values[identifier] = data_value(None)
     fake = FakeSyncUAClient(values=values)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -331,7 +332,7 @@ def test_unexpected_non_good_optional_node_still_fails(status: int) -> None:
     values["P1_310_DrvCurrent"] = data_value(None, status=status)
     fake = FakeSyncUAClient(values=values)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -349,7 +350,7 @@ def test_partial_connect_failure_is_cleaned_up_and_close_is_idempotent() -> None
         connect_error=OSError("offline"),
     )
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -371,7 +372,7 @@ def test_namespace_failure_is_cleaned_up() -> None:
         namespace_error=ValueError("namespace missing"),
     )
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -387,7 +388,7 @@ def test_read_requires_connection_and_rejects_result_count_mismatch() -> None:
 
     fake = FakeSyncUAClient(values=good_values())
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -421,7 +422,7 @@ def test_malformed_values_fail_without_becoming_influx_fields(
     values[identifier] = data_value(value)
     fake = FakeSyncUAClient(values=values)
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
     )
@@ -436,7 +437,7 @@ def test_clock_is_normalized_to_utc_and_close_is_idempotent() -> None:
 
     fake = FakeSyncUAClient(values=good_values())
     client = HiCubeNeoClient(
-        ip_address="192.0.2.1",
+        host="192.0.2.1",
         timeout_s=5,
         client_factory=make_factory(fake),
         clock=lambda: datetime.fromisoformat("2026-08-28T02:00:00-05:00"),
