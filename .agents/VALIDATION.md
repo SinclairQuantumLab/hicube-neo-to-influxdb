@@ -417,3 +417,40 @@ Current offline checks:
   pre-existing README checkout/startup/Supervisor warnings.
 
 No live HiCube read, InfluxDB upload/query, or Supervisor action was performed.
+
+## 2026-08-28 numbered installation correction
+
+The current default branches of all nine accessible Sinclair relays were
+rechecked directly: DATAQ, IQAir, Koheron CTL, LFI3751, multivisor, NUT, Pico
+TC-08, SensorPush, and ULE ion pump. Eight place `git clone` in a numbered
+installation/setup sequence; the modern credential-submodule examples use
+`git clone --recurse-submodules`. Pico retains its older separate credential
+clone workflow and is not the applicable pattern here.
+
+The README now follows the requested operator flow: a numbered `Installation`
+section begins with the recursive clone, continues through `uv sync` and local
+settings, and ends with short optional discovery and Supervisor registration
+steps. `Usage` follows as a separate section. The former long discovery,
+configuration, and Supervisor instructions were removed; the two ready-to-copy
+Supervisor filenames and both current startup wrappers are named directly.
+
+The intended clone URL is
+`https://github.com/SinclairQuantumLab/hicube-neo-to-influxdb.git`. A read-only
+`git ls-remote` check currently reports that repository as not found, and this
+local repository has no configured remote. Publishing the repository remains
+an external prerequisite for that fresh-clone command to succeed.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **55 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- The strict audit now passes the recursive-clone, submodule-recovery, startup
+  wrapper, and Supervisor-filename checks. It still exits 1 for the intentional
+  absent reconnect delay and two README heading heuristics. Manual review
+  confirms that the numbered `Installation` leads directly to the first dry-run
+  under `Usage`, and that settings, operation, schema, optional deployment, and
+  troubleshooting are all present without restoring the removed long sections.
+
+No live device read, InfluxDB upload/query, Supervisor action, remote creation,
+or Git push was performed.

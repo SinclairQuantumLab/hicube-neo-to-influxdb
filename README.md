@@ -1,175 +1,126 @@
 # hicube-neo-to-influxdb
 
-Read the current state of a Pfeiffer HiCube Neo pumping station through the read-only access to its PVViewer OPC UA server and relay the status to InfluxDB.
+Read one Pfeiffer HiCube Neo pumping station through its PVViewer OPC UA server
+and relay each station-wide snapshot to InfluxDB for Grafana. Device access is
+read-only: the app reads Values but never writes a Value or calls a Method.
 
 ## Requirements
 
-- A powered HiCube Neo with its PVViewer OPC UA server enabled and reachable.
+- A powered HiCube Neo with its PVViewer OPC UA server enabled and reachable
+- Git, Python 3.11 or newer, and [`uv`](https://docs.astral.sh/uv/)
+- Access to the private `imaq-secret` repository for InfluxDB uploads
 
+## Installation
 
-## Quick start
+1. Clone the repository and its credential submodule into the standard project
+   directory:
 
-From the repository root, create the locked Python environment and a `settings.toml` file from the ``settings.toml.template` template file:
+    ```bash
+    cd "$HOME/Projects"
+    git clone --recurse-submodules https://github.com/SinclairQuantumLab/hicube-neo-to-influxdb.git
+    cd hicube-neo-to-influxdb
+    ```
 
-```powershell
-uv sync
-cp .\settings.toml.template .\settings.toml
-```
+    For an existing checkout that was cloned without submodules, run:
 
-Edit `settings.toml` and replace the documentation-only address with the
-HiCube Neo's IP address. Do not include `opc.tcp://`. Append `:PORT` if the device does not use the default port 4840.
+    ```bash
+    git submodule update --init --recursive
+    ```
 
-Read one real snapshot without loading credentials or uploading anything:
+2. Install the project dependencies:
 
-```bash
-uv run python main.py --settings settings.toml --once --dry-run
-```
+    ```bash
+    uv sync
+    ```
 
-A successful first run prints a line beginning with:
+3. Create the local settings file.
 
-```text
-Iteration 1: dry-run record, not uploaded:
-```
+    Windows PowerShell:
 
-The line is followed by the complete InfluxDB record that would be written, and
-the process exits. Review its measurement, tags, fields, and timestamp before
-proceeding to an upload-enabled run.
+    ```powershell
+    Copy-Item .\settings.toml.template .\settings.toml
+    ```
 
-## Find the HiCube Neo on the network
+    Linux:
 
-If the IP address is unknown, scan an explicit network that this computer is
-authorized to probe. Replace the documentation-only CIDR below with the host's
-actual local network:
+    ```bash
+    cp settings.toml.template settings.toml
+    ```
 
-```bash
-uv run python query_device.py 192.0.2.0/24
-```
+    Edit `settings.toml` and enter the HiCube Neo IP address. Do not include
+    `opc.tcp://`; append `:PORT` only when the device does not use port 4840.
+    The template comments describe the three supported settings.
 
-The command checks TCP port 4840 by default and then verifies each open
-candidate by connecting read-only, resolving the PVViewer namespace, and
-reading only `P1_355_Serial No`. It does not browse the full address space or
-read telemetry. Add `--port PORT` to search a nondefault OPC UA port.
+4. Optional: if the IP address is unknown, scan an authorized local network and
+   use the address reported for the verified candidate:
 
-A verified device looks like this:
+    ```bash
+    uv run python query_device.py 192.0.2.0/24
+    ```
 
-```text
-Found 1 host(s) with TCP/4840 open in 192.0.2.0/24; verified 1 HiCube Neo candidate(s).
+5. Optional: if Supervisor is already installed, copy the ready-to-use
+   configuration for the host into its `conf.d` directory.
 
-[1] 192.0.2.1
-  Endpoint: opc.tcp://192.0.2.1:4840
-  Verified HiCube Neo: yes
-  P1 serial number: <redacted>
-```
+    Windows PowerShell:
 
-Use the verified address as `ip_address` in `settings.toml`, appending the
-reported nondefault port when applicable. An unverified candidate has the
-selected port open but does not expose the expected namespace and P1 serial
-node; its warning explains the failed check. The command exits with status 1
-when no HiCube Neo is verified.
+    ```powershell
+    Copy-Item .\supervisor\hicube-neo-to-influxdb.windows.conf "$HOME\Projects\supervisor\conf.d\hicube-neo-to-influxdb.conf"
+    ```
 
-Useful options:
+    Linux:
 
-```bash
-uv run python query_device.py 192.0.2.0/24 --timeout-s 3 --concurrency 32
-uv run python query_device.py 192.0.2.0/24 --port 3020
-uv run python query_device.py 192.0.2.0/24 --json
-```
+    ```bash
+    cp supervisor/hicube-neo-to-influxdb.linux.conf "$HOME/Projects/supervisor/conf.d/hicube-neo-to-influxdb.conf"
+    ```
 
-The largest accepted network contains 4096 addresses. Keep the network narrow;
-the relay needs only one verified address.
+    Both configurations expect this repository at
+    `$HOME/Projects/hicube-neo-to-influxdb`, use the prepared `.venv`, and ship
+    with `autostart=false`. Their startup wrappers are `Startup.ps1` and
+    `Startup.sh`.
 
-## Configure the relay
+## Usage
 
-`settings.toml` is local and ignored by Git. This app uses three top-level
-values:
+1. Read and print one real snapshot without loading InfluxDB credentials or
+   uploading data:
 
-| Setting | Valid value | Template value | Purpose |
-| --- | --- | ---: | --- |
-| `ip_address` | IP address, optionally followed by `:PORT` | `<IP_ADDRESS>[:<PORT#>]` placeholder | Address and optional port used to build the OPC UA endpoint |
-| `interval_s` | Finite number greater than 0, seconds | `1` | Time between continuous polling-cycle starts |
-| `timeout_s` | Finite number greater than 0, seconds | `1` | OPC UA connection and request timeout |
+    ```bash
+    uv run python main.py --settings settings.toml --once --dry-run
+    ```
 
-Increase `timeout_s` if a reachable device responds too slowly for the template
-value. The interval and timeout have different roles: `interval_s` controls how
-often a new snapshot cycle starts, while `timeout_s` bounds one connection or
-request.
+2. After reviewing the dry-run record, upload one snapshot:
 
-When no port is present, the relay uses 4840. Use `192.168.1.35:3020` for a
-nondefault IPv4 port. A bare IPv6 address uses 4840; use
-`[2001:db8::1]:3020` to select a port for IPv6.
+    ```bash
+    uv run python main.py --settings settings.toml --once
+    ```
 
-The measurement, failure threshold, recovery policy, and credential path are
-fixed for this HiCube Neo app. There is no `[source]` table and no
-`measurement`, `device_identifier`, or `reconnect_delay_s` setting. The device
-identifier is read from the P1/TC 80 electronic-drive serial node.
+    Uploads read `imaq-secret/auth.toml`. Query the new point back and verify its
+    schema and timestamp before continuous operation.
 
-### InfluxDB credentials
+3. Run continuously:
 
-Before the first authorized upload, initialize the private submodule:
+    ```bash
+    uv run python main.py --settings settings.toml
+    ```
 
-```bash
-git submodule update --init --recursive
-```
+The first polling cycle starts immediately. `interval_s` controls the time
+between cycle starts, while `timeout_s` limits one OPC UA connection or request.
+If a source operation fails, the relay closes the session, reconnects
+immediately, and retries once. The third unresolved lifetime failure exits the
+process so Supervisor can restart it. Successful cycles do not reset that
+counter.
 
-Uploads read `imaq-secret/auth.toml`. It must contain an `[influxdb]` table with
-nonempty `url`, `token`, `org`, and `bucket` values. Never copy those values
-into `settings.toml`, this README, or logs. Dry-run does not open the auth file
-or create an InfluxDB client.
-
-## Run the relay
-
-Commission the relay in this order.
-
-### 1. Read one sample without uploading
-
-```bash
-uv run python main.py --settings settings.toml --once --dry-run
-```
-
-This exercises the real OPC UA connection, batch read, value validation, and
-InfluxDB record conversion, then prints the record and exits.
-
-### 2. Upload one sample
-
-Run this only after reviewing a current dry-run and receiving authorization to
-write to the configured InfluxDB bucket:
-
-```bash
-uv run python main.py --settings settings.toml --once
-```
-
-Success prints `Iteration 1: uploaded one snapshot`. Query that point back and
-verify the schema and UTC timestamp before continuous operation.
-
-### 3. Run continuously
-
-```bash
-uv run python main.py --settings settings.toml
-```
-
-The first cycle starts immediately. Later cycles start at monotonic
-`interval_s` deadlines. Cycles never overlap, missed cycles are not replayed,
-and an overrun moves the next deadline to one interval after the current cycle.
-
-The same healthy OPC UA session is reused. When a connection or read fails, the
-relay closes that session, reconnects immediately, and retries the read once.
-There is no separate reconnect delay. If the retry or InfluxDB write still
-fails, the cycle consumes one lifetime failure. Successful cycles do not reset
-the counter; the third unresolved failure exits nonzero so Supervisor can
-restart the process.
-
-Stop a foreground run with `Ctrl+C`. SIGINT and SIGTERM stop new work and close
-the OPC UA session and InfluxDB client. Normal status goes to stdout; warnings
-and errors go to stderr.
+Stop a foreground process with `Ctrl+C`. The relay closes its OPC UA and
+InfluxDB clients during normal shutdown and signal handling. Supervisor owns the
+continuous-process stdout and stderr logs.
 
 ## Data written to InfluxDB
 
-Every successful batch read becomes one point with this fixed schema:
+Each successful batch read becomes one point with this fixed schema:
 
 | Kind | Exact InfluxDB name | Type or value |
 | --- | --- | --- |
 | Measurement | `pfeiffer_hicube_neo` | fixed |
-| Tag | `Serial number` | P1/TC 80 electronic-drive serial from `P1_355_Serial No` |
+| Tag | `Serial number` | P1/TC 80 electronic-drive serial |
 | Field | `P1 Error Code` | string |
 | Field | `P1 Actual Speed[Hz]` | float |
 | Field | `P1 Drive Current[A]` | float |
@@ -187,165 +138,48 @@ Every successful batch read becomes one point with this fixed schema:
 | Field | `P2 Pump Temperature[degC]` | float |
 | Field | `G1 Pressure[Torr]` | float |
 
-PVViewer supplies `G1_pressure` in mbar. The relay converts that value to Torr
-when it builds the InfluxDB record.
+PVViewer supplies `G1_pressure` in mbar; the relay converts it to Torr when it
+builds the InfluxDB record. The point timestamp is the collector's aware UTC
+time immediately after the single batch read.
 
-The point time is the collector's aware UTC time taken immediately after the
-single OPC UA batch read. Individual PVViewer Values can have different source
-timestamps, so no one Value's timestamp is presented as the time of the whole
-station snapshot.
+The P1 serial, both actual-speed fields, and pressure are required. Other fields
+are omitted only when their optional node is unavailable or contains a Good null
+value. A bad-status or malformed required value rejects the snapshot.
 
-The P1 serial, both actual-speed fields, and pressure are required. A missing,
-null, malformed, or bad-status required value rejects the snapshot. Other
-telemetry is omitted only when the server reports `BadNodeIdUnknown` or a Good
-null value. Other bad status codes reject the snapshot instead of silently
-writing partial data.
-
-`P1` is the HiPace turbo-pump channel exposed through its integrated TC 80
-electronic drive; `P2` is the separate MVP030 pump channel. `Serial number` is
-the TC 80 serial reported by P1, not a separately verified station-level HiCube
-serial or the serial printed on the turbo-pump body. The existing tag name is
-retained for Grafana compatibility.
-
-## Run automatically with Supervisor
-
-Prepare the relay first with `uv sync --locked`, `settings.toml`, the private
-submodule, a successful current dry-run, and one authorized upload that has been
-queried back. The startup wrappers run the prepared project `.venv` directly
-and never resolve dependencies during a restart.
-
-Both app templates use the program name `hicube-neo-to-influxdb`, five bounded
-startup retries, `autorestart=unexpected`, and rotated stdout/stderr logs. They
-ship with `autostart=false`; keep that setting until the managed test run below
-succeeds.
-
-### Windows
-
-The supported host manager is the current Sinclair
-[`supervisor-windows`](https://github.com/SinclairQuantumLab/supervisor-windows)
-project, installed as `$HOME\Projects\supervisor` and run for the logged-in user
-through Task Scheduler. If it is not installed, prepare it first:
-
-```powershell
-Set-Location "$HOME\Projects"
-git clone https://github.com/SinclairQuantumLab/supervisor-windows.git supervisor
-Set-Location .\supervisor
-uv sync
-Copy-Item .\supervisord.conf.template .\supervisord.conf
-```
-
-Replace `<PASSWORD>` in `supervisord.conf`, then register and start its scheduled
-task:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\mount-supervisord-task-scheduler.ps1 -RunNow
-```
-
-From the HiCube relay directory, install this app's configuration and load it:
-
-```powershell
-Copy-Item .\supervisor\windows.conf.template "$HOME\Projects\supervisor\conf.d\hicube-neo-to-influxdb.conf"
-$supervisorCtl = "$HOME\Projects\supervisor\.venv\Scripts\supervisorctl.exe"
-& $supervisorCtl -u "<USERNAME>" -p "<PASSWORD>" update
-& $supervisorCtl -u "<USERNAME>" -p "<PASSWORD>" start hicube-neo-to-influxdb
-& $supervisorCtl -u "<USERNAME>" -p "<PASSWORD>" status
-```
-
-`supervisor/windows.conf.template` launches `Startup.ps1` from
-`$HOME\Projects\hicube-neo-to-influxdb`. Its logs are written under
-`$HOME\Projects\supervisor\logs`.
-
-### Linux
-
-The supported host manager is the current Sinclair
-[`supervisor-linux`](https://github.com/SinclairQuantumLab/supervisor-linux)
-project, installed as `$HOME/Projects/supervisor` and run by systemd as the
-deployment user. If it is not installed, prepare it first:
-
-```bash
-cd "$HOME/Projects"
-git clone https://github.com/SinclairQuantumLab/supervisor-linux.git supervisor
-cd supervisor
-uv sync
-cp supervisord.conf.template supervisord.conf
-chmod 600 supervisord.conf
-chmod +x supervisorctl.sh
-```
-
-Replace `<PASSWORD>` in `supervisord.conf`, then register and start the service:
-
-```bash
-sudo bash ./mount-supervisord-systemd.sh --run-now
-```
-
-From the HiCube relay directory, install this app's configuration and load it:
-
-```bash
-cp supervisor/linux.conf.template "$HOME/Projects/supervisor/conf.d/hicube-neo-to-influxdb.conf"
-"$HOME/Projects/supervisor/supervisorctl.sh" update
-"$HOME/Projects/supervisor/supervisorctl.sh" start hicube-neo-to-influxdb
-"$HOME/Projects/supervisor/supervisorctl.sh" status hicube-neo-to-influxdb
-```
-
-`supervisor/linux.conf.template` launches `Startup_bash` from
-`$HOME/Projects/hicube-neo-to-influxdb`. Its logs are written under
-`$HOME/Projects/supervisor/logs`.
-
-After the explicit managed run succeeds, stop it, change the installed app
-configuration to `autostart=true`, run `supervisorctl update`, and verify one
-unexpected-exit restart. Installing or enabling Supervisor is an operational
-change and should be done only on the intended host.
+`Serial number` comes from `P1_355_Serial No`: it identifies the P1/TC 80
+electronic drive, not a separately verified station-level or turbo-pump-body
+serial number.
 
 ## Troubleshooting
 
-- **Configuration error:** `settings.toml` must define the three settings
-  documented above. The address must not include a scheme; an optional port must
-  be an integer from 1 through 65535. Both numeric settings must be finite and
-  greater than zero.
-- **No discovery candidate:** confirm the pumping station and PVViewer OPC UA
-  server are on, the host is on a routed network that reaches the device, and
-  the selected TCP port is allowed. Retry a small authorized network with the
-  matching `--port` and a larger `--timeout-s`.
-- **Port open but candidate unverified:** the endpoint may be a different OPC UA
-  product, use a different PVViewer namespace, or lack the expected P1 serial
-  node. Do not upload until a candidate verifies.
-- **OPC UA security error:** this app currently uses Anonymous with
-  SecurityPolicy None. A device configured to require signing, encryption, or a
-  user identity needs a separately validated client change.
-- **Read timeout or disconnect:** the relay already reconnects immediately and
-  retries once. Increase `timeout_s` if the link is slow; `interval_s` does not
-  change the request timeout.
-- **A field is absent:** only optional unknown or Good-null nodes are omitted. A
-  required or bad-status value rejects the complete snapshot and is logged as a
-  failure.
-- **InfluxDB upload fails:** verify reachability and the private `url`, `org`,
-  `bucket`, and token permissions without printing the token. Return to
-  `--once --dry-run` to isolate HiCube reads from InfluxDB.
-- **Supervisor will not keep the app running:** run `Startup.ps1` or
-  `Startup_bash` manually, then inspect the configured stderr log. A missing
-  `.venv`, `settings.toml`, or private submodule must be fixed before Supervisor
-  starts the relay.
+- If discovery finds no verified candidate, confirm the device and PVViewer OPC
+  UA server are on, the network reaches the device, and the selected port is
+  allowed.
+- If settings validation fails, keep `settings.toml` limited to `ip_address`,
+  `interval_s`, and `timeout_s`, following `settings.toml.template`.
+- If reads time out, increase `timeout_s`; changing `interval_s` does not change
+  request timeouts.
+- If uploads fail, verify the private InfluxDB configuration and return to
+  `--once --dry-run` to isolate device access from InfluxDB.
+- If Supervisor cannot start the app, run `Startup.ps1` or `Startup.sh` manually
+  and inspect Supervisor's stderr log.
 
 ## Validation status
 
-On 2026-08-28, a read-only `/32` discovery verified the configured HiCube Neo,
-and `--once --dry-run` returned all fields in the then-current `HiCubeNeo`
-schema using `interval_s = 30` and `timeout_s = 10`. The P1 serial was redacted
-from the validation record. No OPC UA Value write or Method call was made.
+Read-only discovery and dry-run checks succeeded against the known HiCube Neo
+on 2026-08-28. One historical point was uploaded and queried back under the old
+`HiCubeNeo` measurement with `source` and `Serial number` tags and pressure in
+mbar.
 
-After a fresh dry-run and explicit authorization on the same date, one snapshot
-was uploaded and queried back. That historical point used measurement
-`HiCubeNeo`, tags `source` and `Serial number`, and field
-`G1 Pressure[mbar]`. The current `pfeiffer_hicube_neo` schema with its sole
-`Serial number` tag and `G1 Pressure[Torr]` field has not been uploaded. The
-serial value was not recorded. Supervisor was not started as part of this check.
-
-The following have not been validated for this project: signed or encrypted OPC
-UA, Supervisor installation or restart behavior, and a broader subnet scan.
-Treat those as pending operational checks, not as capabilities proven by the
-current live evidence.
-
+The current `pfeiffer_hicube_neo` schema uses only the `Serial number` tag and
+stores pressure in Torr. It has passed offline tests but has not yet received a
+current live dry-run or InfluxDB upload. Supervisor activation, signed or
+encrypted OPC UA, and a broader subnet scan have not been validated.
 
 ## Developer's note
-- The verified device accepts an anonymous OPC UA connection without message security. 
-Signed or encrypted endpoints are not currently supported by this app.
+
+- The verified device accepts an anonymous OPC UA connection without message
+  security. Signed or encrypted endpoints are not currently supported.
+- The documented GitHub clone URL is the intended publication location. The
+  current local repository has no remote, and that GitHub repository must be
+  created before a fresh clone can succeed.
