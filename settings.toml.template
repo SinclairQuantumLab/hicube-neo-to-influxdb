@@ -1,0 +1,11 @@
+# Copy this file to ignored settings.toml and replace source placeholders.
+measurement = "HiCubeNeo"
+interval_s = 30
+reconnect_delay_s = 10
+exception_threshold = 3
+auth_path = "imaq-secret/auth.toml"
+
+[source]
+endpoint = "opc.tcp://DEVICE_HOST:4840"
+device_identifier = "<device identifier>"
+timeout_s = 10

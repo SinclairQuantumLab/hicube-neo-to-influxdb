@@ -1,0 +1,15 @@
+; Copy into the Windows Supervisor conf.d directory after replacing paths if needed.
+[program:hicube-neo-to-influxdb]
+command="C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%(ENV_USERPROFILE)s\Projects\hicube-neo-to-influxdb\Startup.ps1"
+directory="%(ENV_USERPROFILE)s\Projects\hicube-neo-to-influxdb"
+process_name=%(program_name)s
+autostart=false
+startsecs=5
+startretries=5
+autorestart=unexpected
+stdout_logfile=%(here)s\..\logs\%(program_name)s_out.log
+stdout_logfile_maxbytes=2MB
+stdout_logfile_backups=2
+stderr_logfile=%(here)s\..\logs\%(program_name)s_err.log
+stderr_logfile_maxbytes=5MB
+stderr_logfile_backups=2

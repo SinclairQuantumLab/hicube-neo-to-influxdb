@@ -1,0 +1,56 @@
+# hicube-neo-to-influxdb Agent Instructions
+
+## Goal
+
+Maintain an async snapshot relay from Pfeiffer HiCube Neo to InfluxDB without
+changing its documented Grafana schema accidentally.
+
+## Safety and compatibility
+
+The simplified source implementation and schema are present as of 2026-08-28.
+Before changing protocol or schema behavior, read `.agents/HANDOFF.md`,
+`.agents/PROTOCOL.md`, and `.agents/VALIDATION.md`. The archived handoff still
+contains its original plan-review gate; do not infer authorization for an
+InfluxDB write or service activation from implementation work alone.
+
+The live OPC UA server exposes writable, control-capable nodes. The relay and
+all validation tools are read-only: never write Values or call Methods. Treat a
+change to measurement, tags, fields, field types, or timestamp policy as a
+Grafana-visible migration requiring explicit review.
+
+Do not upload to InfluxDB or enable Supervisor until the user separately and
+explicitly authorizes that external action after reviewing a current dry-run.
+
+## File ownership
+
+- `hicube_neo_client.py` is the source of truth for connection, exact PVViewer
+  NodeIds, read quality, protocol parsing, and normalized snapshots.
+- `main.py` is the source of truth for settings, acquisition policy, InfluxDB
+  record names, failure accounting, CLI behavior, signals, and cleanup.
+- `discover_opcua.py` is an investigation utility, not a runtime dependency.
+- Startup wrappers execute the prepared `.venv` interpreter and must not run
+  dependency resolution during a restart.
+
+## Working rules
+
+- Use `uv` for Python dependency and test commands.
+- Keep deployer values in ignored `settings.toml` and credentials in the private
+  `imaq-secret` submodule. Never print or commit credential values.
+- Keep source-facing attributes in `snake_case` and map them to documented,
+  human-readable InfluxDB names only in `main.py`.
+- Preserve measurement, tag, field, timestamp, and CLI compatibility unless a
+  migration is explicitly requested.
+- One unresolved source failure receives one reconnect and retry. Lifetime
+  failures do not reset after success and raise at the configured threshold.
+- Multi-device mode is false. One batch read becomes one station-wide point.
+- Optional local measurement logging is intentionally absent; Supervisor owns
+  stdout/stderr logs. Protocol notes are enabled.
+- Do not add unverified P1/P2 semantic roles, P1C1 configuration values, or the
+  uncharacterized `P1_STATUS`/`P2_STATUS` nodes to the schema.
+
+## Verification
+
+Run the skill's strict audit, offline tests, and Ruff before live access. Run
+`--once --dry-run` before one authorized upload. State when hardware, network,
+account, or InfluxDB checks were not available instead of treating historical
+results as current evidence.
