@@ -598,3 +598,40 @@ claim that the parent repository was unpublished.
 No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
 inspection, Supervisor action, or service activation was performed for this
 work.
+
+## 2026-08-29 historical upload batching and progress
+
+Before this change, the complete historical records dictionary array was sent
+through one synchronous InfluxDB request. The existing importer and direct CLI
+work was first committed as `1490fb5` so the requested upload-control change has
+a clean baseline.
+
+`upload_csv.py` now writes synchronous batches of 100 records by default and
+accepts a positive `--batch-size N` override. It prints
+`Uploading N pressure record(s)...` before writing, then updates one terminal
+progress bar after each successful batch. Progress is expressed only as `i/N`;
+no percentage is calculated or displayed. `--at-once` retains the former
+complete-array single request and intentionally displays no progress bar. The
+two upload-mode options are mutually exclusive.
+
+No request is retried automatically. A failure or interruption reports the
+number of records in earlier requests that returned successfully. When the
+current request raised, its outcome is identified as potentially ambiguous.
+This makes the partial-success boundary visible without claiming that the
+failed request stored no records.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **81 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- Ruff format checks for `upload_csv.py` and `test_upload_csv.py`,
+  `git diff --check`, and the direct-script static check passed.
+- Whole-script tests cover default 100-record batches, a custom batch size,
+  `i/N` output without `%`, `--at-once`, invalid/conflicting options, first-write
+  failure, confirmed partial completion, no retry, and client cleanup.
+- The current canonical skill package still contains no strict-audit
+  executable, so that check was unavailable.
+
+No live device access, real CSV upload, InfluxDB request/query, credential
+inspection, Supervisor action, or service activation was performed.

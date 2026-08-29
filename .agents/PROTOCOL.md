@@ -195,7 +195,8 @@ space, read telemetry, write Values, or call Methods.
 
 ## Historical CSV import contract
 
-`upload_csv.py` accepts one or more PVViewer exports with the exact columns
+`upload_csv.py` accepts one or more UaExpert exports of the PVViewer G1 Value
+with the exact columns
 `PrimaryKey`, `DataType`, `Value`, `StatusCode`, `SourceTimeStamp`, and
 `ServerTimeStamp`. The opaque export `PrimaryKey` is not used for identity or
 schema. Each row must report OPC UA Float datatype `0x000a`, Good status
@@ -219,6 +220,13 @@ changing `main.py`'s live acquisition policy.
 
 All CSV rows are validated and accumulated into one records dictionary array
 before credentials are opened. Dry-run does not open the auth file or construct
-an InfluxDB client. An authorized upload submits the complete array in one
-synchronous request and never retries a failed or interrupted request whose
-outcome could be ambiguous.
+an InfluxDB client. An authorized upload writes synchronous batches of 100
+records by default; `--batch-size` selects another positive bound. The terminal
+progress bar advances after each successful batch and reports `i/N` without a
+percentage. `--at-once` instead submits the complete array in one request and
+shows no progress bar.
+
+No failed or interrupted request is retried automatically. In batch mode,
+earlier requests may already be stored when a later request fails. The importer
+reports the confirmed completed-record count and distinguishes a currently
+failed or interrupted request whose outcome may be ambiguous.

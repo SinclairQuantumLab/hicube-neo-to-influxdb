@@ -1,9 +1,10 @@
-"""Batch-upload historical PVViewer G1 pressure CSV exports to InfluxDB.
+"""Batch-upload historical UaExpert G1 pressure CSV exports to InfluxDB.
 
 The CSV files do not contain the P1/TC 80 serial number required by the
 deployed InfluxDB schema. Supply it with ``-SN``/``--serial-number`` or enter it
 at the stdin prompt. Every row becomes one pressure-only historical point in a
-single synchronous records-dictionary-array write. No upload is retried.
+records dictionary array. Uploads use bounded synchronous batches by default;
+``--at-once`` sends the complete array in one request. No upload is retried.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ SERIAL_TAG = "Serial number"
 PRESSURE_FIELD = "G1 Pressure[Torr]"
 HPA_TO_TORR = 760.0 / 1013.25
 AUTH_PATH = Path("imaq-secret/auth.toml")
+DEFAULT_BATCH_SIZE = 100
+PROGRESS_BAR_WIDTH = 40
 
 CSV_HEADER = (
     "PrimaryKey",
@@ -46,7 +49,7 @@ UINT32_MAX = 0xFFFFFFFF
 
 PARSER = argparse.ArgumentParser(
     description=(
-        "Validate PVViewer G1 pressure CSV exports and prepare or upload one "
+        "Validate UaExpert G1 pressure CSV exports and prepare or upload one "
         "InfluxDB records dictionary array."
     )
 )
@@ -54,7 +57,7 @@ PARSER.add_argument(
     "csv_files",
     nargs="+",
     type=Path,
-    help="one or more PVViewer pressure CSV files",
+    help="one or more UaExpert pressure CSV files",
 )
 PARSER.add_argument(
     "-SN",
@@ -66,9 +69,25 @@ PARSER.add_argument(
     action="store_true",
     help="validate and summarize records without loading credentials or uploading",
 )
+UPLOAD_MODE_GROUP = PARSER.add_mutually_exclusive_group()
+UPLOAD_MODE_GROUP.add_argument(
+    "--batch-size",
+    type=int,
+    metavar="N",
+    help=f"records per synchronous write (default: {DEFAULT_BATCH_SIZE})",
+)
+UPLOAD_MODE_GROUP.add_argument(
+    "--at-once",
+    action="store_true",
+    help="write the complete records array once without a progress bar",
+)
 ARGS = PARSER.parse_args()
 
-# PVViewer exports do not carry the device identity used by the deployed tag.
+BATCH_SIZE = DEFAULT_BATCH_SIZE if ARGS.batch_size is None else ARGS.batch_size
+if BATCH_SIZE <= 0:
+    PARSER.error("--batch-size must be positive")
+
+# UaExpert exports do not carry the device identity used by the deployed tag.
 # One explicit serial therefore applies to every selected file and prepared point.
 SERIAL_NUMBER = ARGS.serial_number
 if SERIAL_NUMBER is None:
@@ -128,7 +147,7 @@ try:
                         f"{CSV_PATH}:{LINE_NUMBER}: row has missing or extra cells"
                     )
 
-                # PrimaryKey is opaque PVViewer bookkeeping. It is deliberately
+                # PrimaryKey is opaque UaExpert bookkeeping. It is deliberately
                 # ignored rather than promoted into the stable InfluxDB schema.
                 try:
                     DATA_TYPE = int(ROW["DataType"].strip(), 0)
@@ -271,14 +290,23 @@ print(
     f"Good-quality rows with nonzero OPC UA info bits = {GOOD_STATUS_WITH_INFO_COUNT}"
 )
 print(f"Prepared records dictionary array length = {len(INFLUXDB_RECORDS)}")
+if ARGS.at_once:
+    print("Upload mode = at once (one request; no progress bar)")
+else:
+    print(f"Upload mode = batches of up to {BATCH_SIZE} record(s)")
 
 # <<<<< bounded review summary <<<<<
 
 
-# >>>>> one optional synchronous upload >>>>>
+# >>>>> optional synchronous batch upload >>>>>
 
 INFLUXDB_CLIENT = None
 EXIT_CODE = 0
+TOTAL_RECORDS = len(INFLUXDB_RECORDS)
+UPLOADED_COUNT = 0
+SUCCESSFUL_BATCH_COUNT = 0
+PROGRESS_ACTIVE = False
+WRITE_ATTEMPTED = False
 if ARGS.dry_run:
     # Keep review mode isolated from both credentials and external side effects.
     print("Dry-run complete; credentials were not loaded and no data was uploaded.")
@@ -292,22 +320,77 @@ else:
         INFLUXDB_BUCKET = INFLUXDB_OPTIONS.pop("bucket")
         INFLUXDB_CLIENT = influxdb_client.InfluxDBClient(**INFLUXDB_OPTIONS)
         INFLUXDB_WRITE_API = INFLUXDB_CLIENT.write_api(write_options=SYNCHRONOUS)
-        # Send the fully validated records array once. Historical batch writes are
-        # not retried because an ambiguous failure could duplicate the request.
-        INFLUXDB_WRITE_API.write(
-            bucket=INFLUXDB_BUCKET,
-            org=INFLUXDB_ORG,
-            record=INFLUXDB_RECORDS,
-        )
+
+        print(f"Uploading {TOTAL_RECORDS} pressure record(s)...")
+        if ARGS.at_once:
+            # Preserve a true one-request path for operators who explicitly choose
+            # it. There is no progress bar because the write has no checkpoints.
+            WRITE_ATTEMPTED = True
+            INFLUXDB_WRITE_API.write(
+                bucket=INFLUXDB_BUCKET,
+                org=INFLUXDB_ORG,
+                record=INFLUXDB_RECORDS,
+            )
+            WRITE_ATTEMPTED = False
+            UPLOADED_COUNT = TOTAL_RECORDS
+            SUCCESSFUL_BATCH_COUNT = 1
+        else:
+            # Update progress only after each synchronous batch returns. The
+            # displayed i/N is therefore the confirmed completed-record count.
+            PROGRESS_ACTIVE = True
+            print(
+                f"[{'-' * PROGRESS_BAR_WIDTH}] 0/{TOTAL_RECORDS}",
+                end="",
+                flush=True,
+            )
+            for BATCH_START in range(0, TOTAL_RECORDS, BATCH_SIZE):
+                BATCH_END = min(BATCH_START + BATCH_SIZE, TOTAL_RECORDS)
+                WRITE_ATTEMPTED = True
+                INFLUXDB_WRITE_API.write(
+                    bucket=INFLUXDB_BUCKET,
+                    org=INFLUXDB_ORG,
+                    record=INFLUXDB_RECORDS[BATCH_START:BATCH_END],
+                )
+                WRITE_ATTEMPTED = False
+                UPLOADED_COUNT = BATCH_END
+                SUCCESSFUL_BATCH_COUNT += 1
+
+                FILLED_WIDTH = UPLOADED_COUNT * PROGRESS_BAR_WIDTH // TOTAL_RECORDS
+                PROGRESS_BAR = "#" * FILLED_WIDTH + "-" * (
+                    PROGRESS_BAR_WIDTH - FILLED_WIDTH
+                )
+                print(
+                    f"\r[{PROGRESS_BAR}] {UPLOADED_COUNT}/{TOTAL_RECORDS}",
+                    end="",
+                    flush=True,
+                )
+            print()
+            PROGRESS_ACTIVE = False
     except KeyboardInterrupt:
+        if PROGRESS_ACTIVE:
+            print()
+            PROGRESS_ACTIVE = False
+        AMBIGUITY = (
+            " The current request outcome may be ambiguous." if WRITE_ATTEMPTED else ""
+        )
         print(
-            "Upload interrupted; the request outcome may be ambiguous.",
+            f"Upload interrupted after {UPLOADED_COUNT}/{TOTAL_RECORDS} confirmed "
+            f"record(s).{AMBIGUITY}",
             file=sys.stderr,
         )
         EXIT_CODE = 130
     except Exception as error:
+        if PROGRESS_ACTIVE:
+            print()
+            PROGRESS_ACTIVE = False
+        FAILURE_CONTEXT = (
+            "; the current request outcome may be ambiguous and was not retried"
+            if WRITE_ATTEMPTED
+            else " without an automatic retry"
+        )
         print(
-            "InfluxDB upload failed without an automatic retry: "
+            f"InfluxDB upload failed after {UPLOADED_COUNT}/{TOTAL_RECORDS} "
+            f"confirmed record(s){FAILURE_CONTEXT}: "
             f"{type(error).__name__}: {error}",
             file=sys.stderr,
         )
@@ -326,12 +409,9 @@ else:
                     EXIT_CODE = 1
 
     if EXIT_CODE == 0:
-        print(
-            f"Uploaded {len(INFLUXDB_RECORDS)} pressure record(s) in one "
-            "synchronous records-array request."
-        )
+        print("Done.")
 
 if EXIT_CODE:
     raise SystemExit(EXIT_CODE)
 
-# <<<<< one optional synchronous upload <<<<<
+# <<<<< optional synchronous batch upload <<<<<

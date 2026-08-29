@@ -41,6 +41,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
   measurement, `Serial number` tag, `G1 Pressure[Torr]` field, float type, and
   conversion. It uses the CSV `SourceTimeStamp` only to preserve historical
   observation time and must not add importer settings to `settings.toml`.
+  Authorized uploads use synchronous batches of 100 records by default with
+  successful-batch `i/N` progress; `--batch-size` changes that bound and
+  `--at-once` preserves a one-request path without a progress bar. Never retry
+  an importer write automatically, and report confirmed partial completion.
 - Startup wrappers execute the prepared `.venv` interpreter and must not run
   dependency resolution during a restart.
 

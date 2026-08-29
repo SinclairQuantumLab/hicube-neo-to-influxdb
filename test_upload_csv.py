@@ -8,7 +8,7 @@ import csv
 import runpy
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import influxdb_client
@@ -28,7 +28,7 @@ CSV_HEADER = (
 
 
 def csv_row(**overrides: str) -> dict[str, str]:
-    """Build one representative PVViewer pressure-export row."""
+    """Build one representative UaExpert pressure-export row."""
 
     row = {
         "PrimaryKey": "1",
@@ -48,7 +48,7 @@ def write_csv(
     *,
     header: Sequence[str] = CSV_HEADER,
 ) -> Path:
-    """Write a synthetic PVViewer CSV fixture with the selected header."""
+    """Write a synthetic UaExpert CSV fixture with the selected header."""
 
     with path.open("w", encoding="utf-8", newline="") as csv_file:
         writer = csv.writer(csv_file)
@@ -77,19 +77,25 @@ verify_ssl = false
 
 
 class FakeWriteAPI:
-    """Capture one records-array write or expose a configured failure."""
+    """Capture records-array writes or fail one selected request."""
 
-    def __init__(self, *, error: Exception | None = None) -> None:
-        """Initialize captured calls and optional write failure."""
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        error_on_call: int = 1,
+    ) -> None:
+        """Initialize captured calls and one optional failing call number."""
 
         self.error = error
+        self.error_on_call = error_on_call
         self.calls: list[dict[str, object]] = []
 
     def write(self, *, bucket: str, org: str, record: object) -> None:
         """Capture the complete call before optionally raising."""
 
         self.calls.append({"bucket": bucket, "org": org, "record": record})
-        if self.error is not None:
+        if self.error is not None and len(self.calls) == self.error_on_call:
             raise self.error
 
 
@@ -438,11 +444,12 @@ def test_help_does_not_prompt_for_serial(monkeypatch: pytest.MonkeyPatch) -> Non
     assert exit_code == 0
 
 
-def test_upload_uses_one_complete_synchronous_records_array(
+def test_at_once_uses_one_complete_synchronous_records_array_without_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Reuse private auth shape and close after exactly one synchronous call."""
+    """Keep one explicit whole-array write path without batch progress."""
 
     path = write_csv(
         tmp_path / "two.csv",
@@ -462,7 +469,7 @@ def test_upload_uses_one_complete_synchronous_records_array(
 
     exit_code, _namespace = run_script(
         monkeypatch,
-        [str(path), "-SN", " SN123456 "],
+        [str(path), "-SN", " SN123456 ", "--at-once"],
     )
 
     assert exit_code == 0
@@ -482,11 +489,118 @@ def test_upload_uses_one_complete_synchronous_records_array(
     assert isinstance(records, list)
     assert len(records) == 2
     assert all(record["tags"] == {"Serial number": "SN123456"} for record in records)
+    output = capsys.readouterr().out
+    assert "Uploading 2 pressure record(s)..." in output
+    assert output.rstrip().endswith("Done.")
+    assert "\r[" not in output
+
+
+def test_default_batch_size_writes_100_records_and_reports_i_over_n(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Write 100 records per default batch and never display a percentage."""
+
+    base_time = datetime(2026, 8, 27, 18, 45, tzinfo=UTC)
+    rows = []
+    for index in range(205):
+        timestamp = (base_time + timedelta(seconds=index)).isoformat()
+        rows.append(
+            csv_row(
+                Value=str(index + 1),
+                SourceTimeStamp=timestamp,
+                ServerTimeStamp=timestamp,
+            )
+        )
+    path = write_csv(tmp_path / "many.csv", rows)
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    write_api = FakeWriteAPI()
+    created = use_fake_influx(monkeypatch, write_api)
+
+    exit_code, namespace = run_script(
+        monkeypatch,
+        [str(path), "-SN", "SN123456"],
+    )
+
+    assert exit_code == 0
+    assert [len(call["record"]) for call in write_api.calls] == [100, 100, 5]
+    assert namespace["BATCH_SIZE"] == 100
+    assert namespace["UPLOADED_COUNT"] == 205
+    assert namespace["SUCCESSFUL_BATCH_COUNT"] == 3
+    assert created[0].close_count == 1
+    output = capsys.readouterr().out
+    assert "Uploading 205 pressure record(s)..." in output
+    assert "0/205" in output
+    assert "100/205" in output
+    assert "200/205" in output
+    assert "205/205" in output
+    assert "%" not in output
+
+
+def test_custom_batch_size_controls_write_and_progress_checkpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Honor a positive operator-selected records-per-request value."""
+
+    path = write_csv(
+        tmp_path / "five.csv",
+        [
+            csv_row(
+                Value=str(index + 1),
+                SourceTimeStamp=f"2026-08-27T18:45:0{index}Z",
+                ServerTimeStamp=f"2026-08-27T18:45:0{index}Z",
+            )
+            for index in range(5)
+        ],
+    )
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    write_api = FakeWriteAPI()
+    use_fake_influx(monkeypatch, write_api)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        [str(path), "-SN", "SN123456", "--batch-size", "2"],
+    )
+
+    assert exit_code == 0
+    assert [len(call["record"]) for call in write_api.calls] == [2, 2, 1]
+    output = capsys.readouterr().out
+    assert "2/5" in output
+    assert "4/5" in output
+    assert "5/5" in output
+
+
+@pytest.mark.parametrize(
+    "upload_options",
+    [
+        ["--batch-size", "0"],
+        ["--batch-size", "-1"],
+        ["--batch-size", "100", "--at-once"],
+    ],
+)
+def test_invalid_or_conflicting_upload_modes_exit_before_file_access(
+    monkeypatch: pytest.MonkeyPatch,
+    upload_options: list[str],
+) -> None:
+    """Reject invalid batch controls through the CLI before external work."""
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["missing.csv", "-SN", "SN123456", *upload_options],
+    )
+
+    assert exit_code == 2
 
 
 def test_write_failure_is_not_retried_and_client_is_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Leave an ambiguous failed bulk request for operator review, not retry."""
 
@@ -504,3 +618,44 @@ def test_write_failure_is_not_retried_and_client_is_closed(
     assert exit_code == 1
     assert len(write_api.calls) == 1
     assert created[0].close_count == 1
+    assert "after 0/1 confirmed record(s)" in capsys.readouterr().err
+
+
+def test_later_batch_failure_reports_confirmed_partial_upload_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Expose confirmed prior batches and leave the failed request unretried."""
+
+    path = write_csv(
+        tmp_path / "five.csv",
+        [
+            csv_row(
+                Value=str(index + 1),
+                SourceTimeStamp=f"2026-08-27T18:45:0{index}Z",
+                ServerTimeStamp=f"2026-08-27T18:45:0{index}Z",
+            )
+            for index in range(5)
+        ],
+    )
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    write_api = FakeWriteAPI(
+        error=RuntimeError("second batch failed"),
+        error_on_call=2,
+    )
+    created = use_fake_influx(monkeypatch, write_api)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        [str(path), "-SN", "SN123456", "--batch-size", "2"],
+    )
+
+    assert exit_code == 1
+    assert len(write_api.calls) == 2
+    assert created[0].close_count == 1
+    captured = capsys.readouterr()
+    assert "2/5" in captured.out
+    assert "after 2/5 confirmed record(s)" in captured.err
+    assert "current request outcome may be ambiguous" in captured.err

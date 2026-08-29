@@ -166,6 +166,21 @@ If the option is omitted, the script asks for the serial on stdin.
 
 ### Usage
 
+Run the commandline below with appropriate options and arguments:
+
+```powershell
+uv run upload_csv.py [-h] [-SN SERIAL_NUMBER] [--dry-run] [--batch-size N | --at-once] csv_files [csv_files ...]
+```
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `-h`, `--help` | Show command help and exit | off |
+| `csv_files` | One or more UaExpert pressure CSV paths | required |
+| `-SN`, `--serial-number` | P1/TC 80 serial tag | prompt on stdin |
+| `--dry-run` | Validate and summarize without credentials or upload | off |
+| `--batch-size N` | Records per synchronous InfluxDB request | `100` |
+| `--at-once` | Upload all records in one request; cannot be combined with `--batch-size` | off |
+
 1. First validate the complete batch without loading credentials or contacting InfluxDB:
 
     ```bash
@@ -180,7 +195,8 @@ If the option is omitted, the script asks for the serial on stdin.
       -SN "<P1_SERIAL_NUMBER>"
     ```
 
-The script validates every row and prepares and submits the entire records dictionary array in one InfluxDB push request.
+The script validates every row and prepares the complete records dictionary array before loading credentials.
+
 
 ## Developer's note
 
