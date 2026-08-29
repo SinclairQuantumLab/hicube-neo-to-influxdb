@@ -23,25 +23,45 @@ read-only: the app reads Values but never writes a Value or calls a Method.
 
     > **NOTE**: the `--recurse-submodules` option clones [`imaq-secret`](https://github.com/SinclairQuantumLab/imaq-secret.git) repo for the credential to access to our InfluxDB together at the right location in this repo.
 
+    For an existing checkout that is missing the credential submodule, run:
+
+    ```bash
+    git submodule update --init --recursive
+    ```
+
 2. Install the project dependencies:
 
     ```bash
     uv sync
     ```
 
-3. Create and edit a `settings.toml` file from `settings.toml.template` template. 
+3. Create and edit a `settings.toml` file from `settings.toml.template` template.
 
-    ```
+    ```bash
     cp settings.toml.template settings.toml
     ```
-    
-    If the IP address is unknown, try running the `query_device.py` script and scan pumping stations in the specified network range:
+
+    Keep this file limited to `host`, optional `port`, `interval_s`, and
+    `timeout_s`. `host` is a hostname or IP literal without `opc.tcp://` or an
+    embedded port; omitted `port` uses 4840. `interval_s` sets the time between
+    polling-cycle starts, while `timeout_s` bounds one connection or request.
+
+    If the address is unknown, scan only an explicit CIDR with
+    `query_device.py`:
 
     ```bash
     uv run python query_device.py 192.0.2.0/24
     ```
 
-5. Optional: to register to `supervisor`, use the `conf.d` template files in `supervisor` folder depending on the OS.
+    Discovery never infers a network and accepts at most 4,096 addresses.
+    `--port`, `--timeout-s`, and `--concurrency` control the bounded scan;
+    `--json` selects machine-readable output. Run `query_device.py --help` for
+    all examples. It exits 1 when no HiCube Neo candidate is verified.
+
+4. Optional: to register with Supervisor, copy the appropriate ready-to-use
+   `supervisor/hicube-neo-to-influxdb.linux.conf` or
+   `supervisor/hicube-neo-to-influxdb.windows.conf` file into the platform's
+   Supervisor `conf.d` directory.
 
 
 ## Usage
@@ -53,7 +73,8 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     uv run python main.py --settings settings.toml --once --dry-run
     ```
 
-2. After reviewing the dry-run record, upload one snapshot:
+2. After reviewing the dry-run record and receiving separate explicit
+   authorization, upload one snapshot:
 
     ```bash
     uv run python main.py --settings settings.toml --once
@@ -86,7 +107,7 @@ PVViewer uses `P1` for the HiPace turbo-pump channel and its integrated TC 80
 drive, `P2` for the separate MVP 030 pump, and `G1` for the PKR 2x1 (CC)
 pressure-gauge channel.
 
-Each successful batch read becomes one point with this fixed schema:
+Each successful live batch read becomes one point with this fixed schema:
 
 | Kind | Exact InfluxDB name | Type or value |
 | --- | --- | --- |
@@ -135,22 +156,33 @@ serial number.
 - If Supervisor cannot start the app, run `Startup.ps1` or `Startup.sh` manually
   and inspect Supervisor's stderr log.
 
-## Validation status
 
-Read-only discovery and dry-run checks succeeded against the known HiCube Neo
-on 2026-08-28. One historical point was uploaded and queried back under the old
-`HiCubeNeo` measurement with `source` and `Serial number` tags and pressure in
-mbar.
+## Tool: Batch uploading [UaExpert](https://www.unified-automation.com/products/development-tools/uaexpert.html)'s local `csv` files
 
-The current `pfeiffer_hicube_neo` schema uses only the `Serial number` tag and
-stores pressure in Torr. It has passed offline tests but has not yet received a
-current live dry-run or InfluxDB upload. Supervisor activation, signed or
-encrypted OPC UA, and a broader subnet scan have not been validated.
+`upload_csv.py` upload batchs of records in `.csv` files saved by exports [UaExpert](https://www.unified-automation.com/products/development-tools/uaexpert.html) GUI software for OPC UA, whose exact header is
+`PrimaryKey,DataType,Value,StatusCode,SourceTimeStamp,ServerTimeStamp` where `value` here refers to the pressure in hPa.
+The `.csv` files do not contain device identity, so provide the same P1/TC 80 serial used by the live relay with `-SN` or `--serial-number`.
+If the option is omitted, the script asks for the serial on stdin.
+
+### Usage
+
+1. First validate the complete batch without loading credentials or contacting InfluxDB:
+
+    ```bash
+    uv run python upload_csv.py "path/to/first.csv" "path/to/second.csv" \
+      -SN "<P1_SERIAL_NUMBER>" --dry-run
+    ```
+
+2. After reviewing that current dry-run and receiving separate authorization for the batch write, run the same command without `--dry-run`:
+
+    ```bash
+    uv run python upload_csv.py "path/to/first.csv" "path/to/second.csv" \
+      -SN "<P1_SERIAL_NUMBER>"
+    ```
+
+The script validates every row and prepares and submits the entire records dictionary array in one InfluxDB push request.
 
 ## Developer's note
 
 - The verified device accepts an anonymous OPC UA connection without message
   security. Signed or encrypted endpoints are not currently supported.
-- The documented GitHub clone URL is the intended publication location. The
-  current local repository has no remote, and that GitHub repository must be
-  created before a fresh clone can succeed.

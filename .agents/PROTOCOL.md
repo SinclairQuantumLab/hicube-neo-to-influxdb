@@ -163,7 +163,7 @@ P1C1 fan-on configuration are not part of the schema. Runtime does not use
 Methods, writes, fuzzy browsing, hard-coded namespace indexes, or asyncua's
 automatic reconnection.
 
-On branch `sync-asyncua-wrapper`, runtime uses `asyncua.sync.Client`. The
+The current runtime uses `asyncua.sync.Client`. The
 wrapper's `SyncNode.read_params()` call preserves the same explicit
 `ReadParameters`, one-service batch, DataValue quality, and timestamp request as
 the asynchronous baseline; no application coroutine or event loop remains.
@@ -177,8 +177,9 @@ delay.
 
 `settings.host` accepts a hostname, IPv4 literal, or bare IPv6 literal without a
 scheme or embedded port. The separate optional integer `settings.port` defaults
-to 4840. The validated host and port are passed separately to the source client,
-which brackets IPv6 only when it constructs the OPC UA endpoint.
+to 4840. The trusted local host and the source-validated port are passed
+separately to the source client, which brackets IPv6 only when it constructs the
+OPC UA endpoint.
 
 ## Network discovery contract
 
@@ -191,3 +192,33 @@ port, resolves `urn:pvviewer:NodeOPCUA-Server`, and reads only
 
 Discovery is limited to 4,096 addresses. It does not browse the full address
 space, read telemetry, write Values, or call Methods.
+
+## Historical CSV import contract
+
+`upload_csv.py` accepts one or more PVViewer exports with the exact columns
+`PrimaryKey`, `DataType`, `Value`, `StatusCode`, `SourceTimeStamp`, and
+`ServerTimeStamp`. The opaque export `PrimaryKey` is not used for identity or
+schema. Each row must report OPC UA Float datatype `0x000a`, Good status
+severity, finite nonnegative pressure, and timezone-aware source and server
+timestamps. Good status values with information bits remain valid. Duplicate
+source instants across the selected files are rejected because they would
+target the same InfluxDB series point.
+
+The user-confirmed meaning of CSV `Value` is G1 pressure in hPa. Since hPa and
+mbar are numerically equal, the importer applies the live relay's exact
+`760 / 1013.25` conversion and writes a float under `G1 Pressure[Torr]`. Every
+row becomes a sparse point in measurement `pfeiffer_hicube_neo` with the
+separately supplied P1/TC 80 `Serial number` tag. No missing P1 or P2 field is
+invented.
+
+The importer uses aware `SourceTimeStamp` normalized to UTC for historical
+placement; `ServerTimeStamp` is validated but is not the point time. This
+import-only timestamp policy deliberately differs from the live station-wide
+collector timestamp. It preserves the archived observation time without
+changing `main.py`'s live acquisition policy.
+
+All CSV rows are validated and accumulated into one records dictionary array
+before credentials are opened. Dry-run does not open the auth file or construct
+an InfluxDB client. An authorized upload submits the complete array in one
+synchronous request and never retries a failed or interrupted request whose
+outcome could be ambiguous.

@@ -1,8 +1,12 @@
 """Test synchronous OPC UA normalization, cleanup, and discovery offline."""
 
+import ast
 import json
+import runpy
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from asyncua import ua
@@ -16,7 +20,25 @@ from hicube_neo_client import (
     HiCubeNeoClient,
     HiCubeNeoReadError,
 )
-from query_device import main as query_device_main
+
+QUERY_SCRIPT_PATH = Path(__file__).with_name("query_device.py")
+
+
+def run_query_script(
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+) -> tuple[int, dict[str, object]]:
+    """Execute the production discovery CLI and capture its exit result."""
+
+    monkeypatch.setattr(sys, "argv", [str(QUERY_SCRIPT_PATH), *arguments])
+    try:
+        namespace: dict[str, object] = runpy.run_path(
+            str(QUERY_SCRIPT_PATH), run_name="__main__"
+        )
+    except SystemExit as error:
+        assert isinstance(error.code, int)
+        return error.code, {}
+    return 0, namespace
 
 
 class FakeSyncNode:
@@ -508,6 +530,19 @@ def test_discovery_lists_open_port_candidates_and_verifies_hicube() -> None:
     assert all(probe_port == 3020 for _, probe_port, _ in probed)
 
 
+def test_query_device_is_a_direct_sequential_script() -> None:
+    """Keep the CLI free of orchestration functions, classes, and a main guard."""
+
+    source = QUERY_SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    assert not any(
+        isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(tree)
+    )
+    assert "if __name__" not in source
+
+
 def test_query_device_json_uses_library_discovery(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -539,9 +574,12 @@ def test_query_device_json_uses_library_discovery(
         classmethod(fake_discover),
     )
 
-    assert query_device_main(
-        ["192.0.2.1/32", "--port", "3020", "--json"]
-    ) == 0
+    exit_code, _namespace = run_query_script(
+        monkeypatch,
+        ["192.0.2.1/32", "--port", "3020", "--json"],
+    )
+
+    assert exit_code == 0
     report = json.loads(capsys.readouterr().out)
     assert report["port"] == 3020
     assert report["candidate_count"] == 1
@@ -550,14 +588,151 @@ def test_query_device_json_uses_library_discovery(
 
 
 def test_query_device_without_network_prints_full_help(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Show actionable discovery help instead of failing silently."""
 
-    assert query_device_main([]) == 2
+    exit_code, _namespace = run_query_script(monkeypatch, [])
 
+    assert exit_code == 2
     output = capsys.readouterr().out
     assert "Scan an explicit IP network" in output
     assert "uv run python query_device.py 192.168.50.0/24" in output
     assert "uv run python query_device.py 192.168.50.31/32" in output
     assert "never inferred or scanned automatically" in output
+
+
+def test_query_device_human_output_preserves_candidate_details(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Retain verified identity and unverified warning details in text output."""
+
+    def fake_discover(
+        cls: type[HiCubeNeoClient],
+        network: str,
+        **options: object,
+    ) -> list[HiCubeNeoCandidate]:
+        assert cls is HiCubeNeoClient
+        assert network == "192.0.2.0/30"
+        assert options == {"port": 4840, "timeout_s": 2.0, "concurrency": 32}
+        return [
+            HiCubeNeoCandidate(
+                ip_address="192.0.2.1",
+                endpoint="opc.tcp://192.0.2.1:4840",
+                verified=True,
+                serial_number="SN123456",
+            ),
+            HiCubeNeoCandidate(
+                ip_address="192.0.2.2",
+                endpoint="opc.tcp://192.0.2.2:4840",
+                verified=False,
+                error="PVViewer namespace missing",
+            ),
+        ]
+
+    monkeypatch.setattr(
+        HiCubeNeoClient,
+        "discover_devices",
+        classmethod(fake_discover),
+    )
+
+    exit_code, _namespace = run_query_script(monkeypatch, ["192.0.2.0/30"])
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert "verified 1 HiCube Neo candidate(s)" in output
+    assert "P1 serial number: SN123456" in output
+    assert "Warning: PVViewer namespace missing" in output
+
+
+def test_query_device_exits_one_when_no_candidate_is_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserve the process status used to distinguish an unsuccessful scan."""
+
+    def fake_discover(
+        cls: type[HiCubeNeoClient],
+        _network: str,
+        **_options: object,
+    ) -> list[HiCubeNeoCandidate]:
+        assert cls is HiCubeNeoClient
+        return []
+
+    monkeypatch.setattr(
+        HiCubeNeoClient,
+        "discover_devices",
+        classmethod(fake_discover),
+    )
+
+    exit_code, _namespace = run_query_script(monkeypatch, ["192.0.2.1/32"])
+
+    assert exit_code == 1
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error_fragment"),
+    [
+        (["not-a-network"], "argument network:"),
+        (["10.0.0.0/8"], "argument network: network may contain"),
+        (["192.0.2.1/32", "--port", "0"], "--port must be between"),
+        (["192.0.2.1/32", "--timeout-s", "0"], "--timeout-s must be positive"),
+        (["192.0.2.1/32", "--timeout-s", "nan"], "--timeout-s must be positive"),
+        (["192.0.2.1/32", "--timeout-s", "inf"], "--timeout-s must be positive"),
+        (
+            ["192.0.2.1/32", "--concurrency", "0"],
+            "--concurrency must be positive",
+        ),
+    ],
+)
+def test_query_device_rejects_invalid_scope_before_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    error_fragment: str,
+) -> None:
+    """Validate scan scope and numeric options without opening the network."""
+
+    def fail_discover(
+        cls: type[HiCubeNeoClient],
+        _network: str,
+        **_options: object,
+    ) -> list[HiCubeNeoCandidate]:
+        assert cls is HiCubeNeoClient
+        raise AssertionError("invalid CLI input reached discovery")
+
+    monkeypatch.setattr(
+        HiCubeNeoClient,
+        "discover_devices",
+        classmethod(fail_discover),
+    )
+
+    exit_code, _namespace = run_query_script(monkeypatch, arguments)
+
+    assert exit_code == 2
+    assert error_fragment in capsys.readouterr().err
+
+
+def test_query_device_keyboard_interrupt_exits_130(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Translate an interrupted scan into the conventional process exit status."""
+
+    def interrupted_discover(
+        cls: type[HiCubeNeoClient],
+        _network: str,
+        **_options: object,
+    ) -> list[HiCubeNeoCandidate]:
+        assert cls is HiCubeNeoClient
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        HiCubeNeoClient,
+        "discover_devices",
+        classmethod(interrupted_discover),
+    )
+
+    exit_code, _namespace = run_query_script(monkeypatch, ["192.0.2.1/32"])
+
+    assert exit_code == 130

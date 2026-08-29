@@ -1,5 +1,10 @@
 # HiCube Neo Validation
 
+> **Chronology note:** This file preserves dated checkpoints. Statements such
+> as "current" or "still" inside an earlier section describe that checkpoint
+> and may be superseded. The final dated section is the current repository
+> status.
+
 ## 2026-08-27 live HiCube Neo investigation
 
 Environment: Windows collector host on the same reachable network as the powered
@@ -523,3 +528,73 @@ Current offline checks:
 
 No live HiCube read, InfluxDB upload/query, Supervisor action, or remote Git
 operation was performed for this refactor.
+
+## 2026-08-28 historical CSV importer and direct CLI refactor
+
+At the user's direction, both one-shot CLI files now use the repository's direct
+sequential script shape. `query_device.py` and `upload_csv.py` have no function,
+class, `main()` wrapper, main guard, or async code. Whole-script tests execute
+the production files with `runpy` while replacing only their device, InfluxDB,
+stdin, and process-argument boundaries.
+
+The discovery CLI retains its explicit bounded CIDR, optional port, timeout,
+concurrency, text/JSON output, and exit-status behavior. Network scanning and
+all OPC UA behavior remain in `HiCubeNeoClient.discover_devices()`; the CLI does
+not add a Value write, Method call, or telemetry read.
+
+The new `upload_csv.py` accepts one or more PVViewer G1 pressure CSV files plus
+`-SN`/`--serial-number`, prompting on stdin when the option is omitted. It
+validates the complete selection before credentials, builds one records
+dictionary array, and either summarizes it under `--dry-run` or submits it in
+one synchronous call without an automatic retry. It preserves measurement
+`pfeiffer_hicube_neo`, tag `Serial number`, float field
+`G1 Pressure[Torr]`, and the `760 / 1013.25` hPa-to-Torr conversion. Imported
+points are intentionally pressure-only and use aware CSV `SourceTimeStamp` in
+UTC for their historical point time; `main.py` retains collector UTC for live
+station-wide snapshots.
+
+The supplied ignored local export was characterized before implementation. It
+contains 71,706 rows from `2026-08-27T18:45:05.776Z` through
+`2026-08-29T03:35:53.615Z`, with values from `2.4e-07` through `929` hPa. Two
+rows carry nonzero OPC UA information bits but still have Good severity. Eleven
+opaque `PrimaryKey` cells contain NUL padding; that unused export key is not
+interpreted. All source timestamps are unique, so the file has no InfluxDB point
+collision under its one supplied serial tag.
+
+A current dry-run of the final direct script used the user-confirmed serial
+without printing it:
+
+```text
+uv --cache-dir .uv-cache run --no-sync python upload_csv.py \
+  ".agents/.agents.local/20260827 NEO 80 pumping station.csv" \
+  -SN <REDACTED> --dry-run
+```
+
+It prepared all 71,706 records, reported the source time and pressure ranges,
+accepted the two Good-with-information rows, exited successfully, did not open
+the auth file, and did not contact or upload to InfluxDB.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **75 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- `upload_csv.py --help` and `query_device.py --help` exited successfully with
+  the documented arguments; discovery with no network printed its full scoped
+  help and requested the preserved non-success status.
+- Static AST tests confirm that `main.py`, `query_device.py`, and
+  `upload_csv.py` contain no production function or class definitions and no
+  main guard.
+- `git diff --check` passed. The current canonical skill package still contains
+  no strict-audit executable, so that historical audit could not be run.
+
+The current GitHub inventory exposed eleven public Sinclair relays. SensorPush
+commit `d58fde86b33a` supplied the source-timestamp historical list-write
+precedent, while current HiCube and SEAS supplied the direct synchronous script
+shape. SensorPush's stale auth/import paths were not copied. The target's
+`origin/main` is now configured and reachable, superseding the older README
+claim that the parent repository was unpublished.
+
+No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
+inspection, Supervisor action, or service activation was performed for this
+work.

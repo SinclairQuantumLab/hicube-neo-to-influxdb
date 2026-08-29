@@ -13,9 +13,11 @@ Before changing protocol or schema behavior, read `.agents/HANDOFF.md`,
 contains its original plan-review gate; do not infer authorization for an
 InfluxDB write or service activation from implementation work alone.
 
-The live OPC UA server exposes writable, control-capable nodes. The relay and
-all validation tools are read-only: never write Values or call Methods. Treat a
-change to measurement, tags, fields, field types, or timestamp policy as a
+The live OPC UA server exposes writable, control-capable nodes. Every OPC UA
+path in the relay, discovery CLI, and validation workflow is read-only: never
+write Values or call Methods. `upload_csv.py` can write only prepared historical
+records to InfluxDB after the required dry-run and authorization. Treat a change
+to measurement, tags, fields, field types, or timestamp policy as a
 Grafana-visible migration requiring explicit review.
 
 Do not upload to InfluxDB or enable Supervisor until the user separately and
@@ -32,7 +34,13 @@ explicitly authorizes that external action after reviewing a current dry-run.
   without an explicit user request.
 - `query_device.py` is a thin read-only discovery CLI over
   `HiCubeNeoClient.discover_devices()`; keep scan and protocol behavior in the
-  client module.
+  client module. It is a direct sequential top-level script without functions,
+  classes, or a `main()` wrapper.
+- `upload_csv.py` is the one-shot historical G1 pressure importer. It is a
+  direct sequential top-level script and must mirror `main.py`'s existing
+  measurement, `Serial number` tag, `G1 Pressure[Torr]` field, float type, and
+  conversion. It uses the CSV `SourceTimeStamp` only to preserve historical
+  observation time and must not add importer settings to `settings.toml`.
 - Startup wrappers execute the prepared `.venv` interpreter and must not run
   dependency resolution during a restart.
 
@@ -41,8 +49,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
 - Use `uv` for Python dependency and test commands.
 - Keep deployer values in ignored `settings.toml` and credentials in the private
   `imaq-secret` submodule. Never print or commit credential values.
-- Keep source-facing attributes in `snake_case` and map them to documented,
-  human-readable InfluxDB names only in `main.py`.
+- Keep live source-facing attributes in `snake_case` and map them to documented,
+  human-readable InfluxDB names only in `main.py`. The historical importer may
+  repeat only the exact existing pressure mapping required to construct its
+  sparse compatible points; `main.py` remains the schema authority.
 - Keep `settings.toml` limited to `host`, optional `port`, `interval_s`, and
   `timeout_s`. `host` accepts a hostname or IP literal without a scheme or
   embedded port; omitted ports use 4840. The measurement, recovery policy, and
@@ -66,7 +76,9 @@ explicitly authorizes that external action after reviewing a current dry-run.
 
 ## Verification
 
-Run the skill's strict audit, offline tests, and Ruff before live access. Run
-`--once --dry-run` before one authorized upload. State when hardware, network,
-account, or InfluxDB checks were not available instead of treating historical
-results as current evidence.
+Run the skill's strict audit when its executable is available, plus offline
+tests and Ruff, before live access. Run `main.py --once --dry-run` before one
+authorized live snapshot upload, and run `upload_csv.py --dry-run` over the
+complete selected files before an authorized historical batch upload. State
+when the audit, hardware, network, account, or InfluxDB checks were not available
+instead of treating historical results as current evidence.

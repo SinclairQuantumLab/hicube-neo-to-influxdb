@@ -1,8 +1,8 @@
 """Discover and list HiCube Neo candidates on an explicit IP network.
 
 Supply either a CIDR network to scan or one address with a /32 suffix. Port 4840
-is the default; use `--port` for another OPC UA port. Run
-`uv run python query_device.py --help` for commands and option details.
+is the default; use ``--port`` for another OPC UA port. The scan only performs
+the read-only discovery implemented by ``HiCubeNeoClient.discover_devices()``.
 """
 
 from __future__ import annotations
@@ -10,143 +10,131 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from hicube_neo_client import OPC_UA_PORT, HiCubeNeoCandidate, HiCubeNeoClient
+from hicube_neo_client import OPC_UA_PORT, HiCubeNeoClient
+
+# >>>>> command line and scan controls >>>>>
+
+PARSER = argparse.ArgumentParser(
+    description=(
+        "Scan an explicit IP network and OPC UA port, then verify HiCube Neo "
+        "candidates using read-only OPC UA requests."
+    ),
+    epilog=(
+        "examples:\n"
+        "  uv run python query_device.py 192.168.50.0/24\n"
+        "  uv run python query_device.py 192.168.50.31/32\n"
+        "  uv run python query_device.py 192.168.50.0/24 --port 3020\n"
+        "\n"
+        "The network is never inferred or scanned automatically."
+    ),
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+)
+PARSER.add_argument(
+    "network",
+    help="CIDR network or one address with /32",
+)
+PARSER.add_argument(
+    "--port",
+    type=int,
+    default=OPC_UA_PORT,
+    help=f"OPC UA TCP port to probe (default: {OPC_UA_PORT})",
+)
+PARSER.add_argument(
+    "--timeout-s",
+    type=float,
+    default=2.0,
+    help="timeout for each TCP and OPC UA operation (default: 2)",
+)
+PARSER.add_argument(
+    "--concurrency",
+    type=int,
+    default=32,
+    help="maximum simultaneous host probes (default: 32)",
+)
+PARSER.add_argument(
+    "--json",
+    action="store_true",
+    help="print a machine-readable JSON report",
+)
+
+# With no scan target, show the scoped examples instead of only a missing-argument
+# error. The operator must always choose the network explicitly.
+if len(sys.argv) == 1:
+    PARSER.print_help()
+    raise SystemExit(2)
+
+ARGS = PARSER.parse_args()
+
+# <<<<< command line and scan controls <<<<<
 
 
-def print_result(
-    network: str,
-    port: int,
-    candidates: list[HiCubeNeoCandidate],
-) -> None:
-    """Print a human-readable summary of open and verified candidates."""
+# >>>>> validate and normalize the explicit scan scope >>>>>
 
-    verified_count = sum(candidate.verified for candidate in candidates)
-    print(
-        f"Found {len(candidates)} host(s) with TCP/{port} open in {network}; "
-        f"verified {verified_count} HiCube Neo candidate(s)."
+try:
+    # Normalize host bits so reporting and the client use one canonical network.
+    NETWORK_OBJECT = ipaddress.ip_network(ARGS.network, strict=False)
+except ValueError as error:
+    PARSER.error(f"argument network: {error}")
+if NETWORK_OBJECT.num_addresses > 4098:
+    PARSER.error("argument network: network may contain at most 4096 hosts")
+NETWORK = str(NETWORK_OBJECT)
+
+if not 1 <= ARGS.port <= 65535:
+    PARSER.error("--port must be between 1 and 65535")
+if not math.isfinite(ARGS.timeout_s) or ARGS.timeout_s <= 0:
+    PARSER.error("--timeout-s must be positive")
+if ARGS.concurrency <= 0:
+    PARSER.error("--concurrency must be positive")
+
+# <<<<< validate and normalize the explicit scan scope <<<<<
+
+
+# >>>>> read-only discovery and operator reporting >>>>>
+
+try:
+    # Socket probing and OPC UA verification remain inside the read-only client.
+    # This script only validates scan controls and formats the returned candidates.
+    CANDIDATES = HiCubeNeoClient.discover_devices(
+        NETWORK,
+        port=ARGS.port,
+        timeout_s=ARGS.timeout_s,
+        concurrency=ARGS.concurrency,
     )
-    for index, candidate in enumerate(candidates, start=1):
-        print()
-        print(f"[{index}] {candidate.ip_address}")
-        print(f"  Endpoint: {candidate.endpoint}")
-        print(f"  Verified HiCube Neo: {'yes' if candidate.verified else 'no'}")
-        if candidate.serial_number is not None:
-            print(f"  P1 serial number: {candidate.serial_number}")
-        if candidate.error is not None:
-            print(f"  Warning: {candidate.error}")
-
-
-def run_scan(args: argparse.Namespace) -> int:
-    """Run one read-only scan and report whether a HiCube Neo was verified."""
-
-    candidates = HiCubeNeoClient.discover_devices(
-        args.network,
-        port=args.port,
-        timeout_s=args.timeout_s,
-        concurrency=args.concurrency,
-    )
-    if args.json:
-        report = {
+    VERIFIED_COUNT = sum(candidate.verified for candidate in CANDIDATES)
+    if ARGS.json:
+        REPORT = {
             "observed_at": datetime.now(UTC).isoformat(),
-            "network": args.network,
-            "port": args.port,
-            "candidate_count": len(candidates),
-            "verified_hicube_neo_count": sum(
-                candidate.verified for candidate in candidates
-            ),
-            "devices": [asdict(candidate) for candidate in candidates],
+            "network": NETWORK,
+            "port": ARGS.port,
+            "candidate_count": len(CANDIDATES),
+            "verified_hicube_neo_count": VERIFIED_COUNT,
+            "devices": [asdict(candidate) for candidate in CANDIDATES],
         }
-        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        print(json.dumps(REPORT, ensure_ascii=False, indent=2, sort_keys=True))
     else:
-        print_result(args.network, args.port, candidates)
-    return 0 if any(candidate.verified for candidate in candidates) else 1
+        print(
+            f"Found {len(CANDIDATES)} host(s) with TCP/{ARGS.port} open in {NETWORK}; "
+            f"verified {VERIFIED_COUNT} HiCube Neo candidate(s)."
+        )
+        for INDEX, CANDIDATE in enumerate(CANDIDATES, start=1):
+            print()
+            print(f"[{INDEX}] {CANDIDATE.ip_address}")
+            print(f"  Endpoint: {CANDIDATE.endpoint}")
+            print(f"  Verified HiCube Neo: {'yes' if CANDIDATE.verified else 'no'}")
+            if CANDIDATE.serial_number is not None:
+                print(f"  P1 serial number: {CANDIDATE.serial_number}")
+            if CANDIDATE.error is not None:
+                print(f"  Warning: {CANDIDATE.error}")
 
+    # A completed scan with no verified device is distinct from a scan error.
+    if VERIFIED_COUNT == 0:
+        raise SystemExit(1)
+except KeyboardInterrupt:
+    raise SystemExit(130) from None
 
-def network_argument(value: str) -> str:
-    """Validate and normalize an explicit, bounded IP network argument."""
-
-    try:
-        network = ipaddress.ip_network(value, strict=False)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
-    if network.num_addresses > 4098:
-        raise argparse.ArgumentTypeError("network may contain at most 4096 hosts")
-    return str(network)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the discovery CLI with safe-scope guidance and examples."""
-
-    parser = argparse.ArgumentParser(
-        description=(
-            "Scan an explicit IP network and OPC UA port, then verify HiCube Neo "
-            "candidates using read-only OPC UA requests."
-        ),
-        epilog=(
-            "examples:\n"
-            "  uv run python query_device.py 192.168.50.0/24\n"
-            "  uv run python query_device.py 192.168.50.31/32\n"
-            "  uv run python query_device.py 192.168.50.0/24 --port 3020\n"
-            "\n"
-            "The network is never inferred or scanned automatically."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "network",
-        type=network_argument,
-        help="CIDR network or one address with /32",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=OPC_UA_PORT,
-        help=f"OPC UA TCP port to probe (default: {OPC_UA_PORT})",
-    )
-    parser.add_argument(
-        "--timeout-s",
-        type=float,
-        default=2.0,
-        help="timeout for each TCP and OPC UA operation (default: 2)",
-    )
-    parser.add_argument(
-        "--concurrency",
-        type=int,
-        default=32,
-        help="maximum simultaneous host probes (default: 32)",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="print a machine-readable JSON report",
-    )
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Parse arguments and run discovery; show full help when none are given."""
-
-    parser = build_parser()
-    arguments = sys.argv[1:] if argv is None else argv
-    if not arguments:
-        parser.print_help()
-        return 2
-    args = parser.parse_args(arguments)
-    if not 1 <= args.port <= 65535:
-        parser.error("--port must be between 1 and 65535")
-    if args.timeout_s <= 0:
-        parser.error("--timeout-s must be positive")
-    if args.concurrency <= 0:
-        parser.error("--concurrency must be positive")
-    try:
-        return run_scan(args)
-    except KeyboardInterrupt:
-        return 130
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+# <<<<< read-only discovery and operator reporting <<<<<
