@@ -341,6 +341,7 @@ def _format_snapshot_log(sample: HiCubeNeoSample) -> str:
             f"P1 Error Code={display(sample.p1_error_code)}",
             f"P2 Speed={display(sample.p2_actual_speed_hz, 'Hz')}",
             f"P2 Error Code={display(sample.p2_error_code)}",
+            "and more.",
         )
     )
 
@@ -459,7 +460,7 @@ class SnapshotCollector:
         uploaded = self.writer.write(record)
         if uploaded:
             log(
-                f"Iteration {iteration}: uploaded one snapshot: "
+                f"Iteration {iteration}: "
                 f"{_format_snapshot_log(sample)}"
             )
         else:
