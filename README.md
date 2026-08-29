@@ -126,7 +126,7 @@ serial number.
 - If discovery finds no verified candidate, confirm the device and PVViewer OPC
   UA server are on, the network reaches the device, and the selected port is
   allowed.
-- If settings validation fails, keep `settings.toml` limited to `host`, optional
+- If settings loading fails, keep `settings.toml` limited to `host`, optional
   `port`, `interval_s`, and `timeout_s`, following `settings.toml.template`.
 - If reads time out, increase `timeout_s`; changing `interval_s` does not change
   request timeouts.

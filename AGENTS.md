@@ -26,7 +26,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
 - `hicube_neo_client.py` is the source of truth for connection, exact PVViewer
   NodeIds, read quality, protocol parsing, and normalized snapshots.
 - `main.py` is the source of truth for settings, acquisition policy, InfluxDB
-  record names, failure accounting, CLI behavior, signals, and cleanup.
+  record names, failure accounting, CLI behavior, signals, and cleanup. It is a
+  sequential top-level script; do not introduce `main()`, orchestration helper
+  methods, configuration loaders, record builders, or service/runner classes
+  without an explicit user request.
 - `query_device.py` is a thin read-only discovery CLI over
   `HiCubeNeoClient.discover_devices()`; keep scan and protocol behavior in the
   client module.
@@ -44,6 +47,8 @@ explicitly authorizes that external action after reviewing a current dry-run.
   `timeout_s`. `host` accepts a hostname or IP literal without a scheme or
   embedded port; omitted ports use 4840. The measurement, recovery policy, and
   credential path are deliberate application constants.
+- Read the trusted local settings directly. Do not add redundant input parsing,
+  validation frameworks, or settings classes to `main.py`.
 - Preserve measurement, tag, field, timestamp, and CLI compatibility unless a
   migration is explicitly requested.
 - One unresolved source failure receives one reconnect and retry. Lifetime

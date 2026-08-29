@@ -480,3 +480,46 @@ Current offline checks:
 - `git diff --check`: passed.
 
 No live HiCube read, InfluxDB upload/query, or Supervisor action was performed.
+
+## 2026-08-28 direct sequential-script refactor
+
+The current default branches of all ten accessible Sinclair relays were
+rechecked, including the newly available `seas-pump-to-influxdb` at `c300aca`.
+Its `e72fdea` and `e2e94a9` changes were the primary implementation reference:
+they replaced application orchestration helpers and `main()` with a direct
+top-level settings, connection, polling, upload, recovery, and cleanup flow.
+The other family repositories confirm that direct module-level orchestration is
+the dominant shape; IQAir remains the source-driven async/class-heavy outlier.
+
+At the user's direction, `main.py` is now a 242-line sequential script rather
+than a 594-line application framework. It has no function, class, `main()`
+wrapper, main guard, protocol abstraction, writer abstraction, settings class,
+configuration loader, record builder, or async code. Timestamped logging moved
+to the same small `supervisor/supervisor_helper.py` boundary used by the closest
+recent reference. Trusted local TOML values are read directly, deliberately
+removing the former application-level host, settings-key, and number-validation
+layer; the source client's protocol-boundary port validation remains.
+
+The refactor preserves measurement `pfeiffer_hicube_neo`, the single `Serial
+number` tag, all 16 fields and types, mbar-to-Torr conversion, collector UTC
+timestamp, synchronous InfluxDB write, optional-field omission, CLI, dry-run
+credential isolation, one immediate reconnect/read retry, cumulative third-
+failure exit, monotonic cycle-start schedule, signal stop request, and resource
+cleanup. The user-selected concise upload log remains unchanged.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **40 passed**. The lower
+  count reflects deletion of tests for removed classes and validation helpers;
+  direct-script tests now execute the production file through `runpy` and cover
+  the preserved contracts above.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- `main.py --help`, `query_device.py --help`, and `git diff --check` passed.
+- Static inspection found no function, class, main guard, coroutine, `asyncio`,
+  OPC UA Value write, or Method call in the relay script.
+- The current canonical skill package contains no strict-audit executable, so
+  the repository instruction's historical strict-audit command was unavailable.
+
+No live HiCube read, InfluxDB upload/query, Supervisor action, or remote Git
+operation was performed for this refactor.

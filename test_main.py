@@ -1,35 +1,31 @@
-"""Test synchronous settings, schema, recovery, scheduling, and cleanup."""
+"""Test the direct relay script, schema, policy, and cleanup offline."""
 
-import argparse
-import inspect
+from __future__ import annotations
+
+import ast
+import runpy
+import signal
+import sys
 import threading
+import time
 import tomllib
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import influxdb_client
 import pytest
-from influxdb_client.client.write_api import SYNCHRONOUS
 
-from hicube_neo_client import HiCubeNeoClient, HiCubeNeoSample
-from main import (
-    AppSettings,
-    ConfigurationError,
-    DryRunWriter,
-    EmptySampleError,
-    InfluxConfig,
-    InfluxDBWriter,
-    SnapshotCollector,
-    build_influx_record,
-    load_influx_config,
-    load_settings,
-    next_poll_deadline,
-    run_application,
-)
+import hicube_neo_client as source_module
+from hicube_neo_client import HiCubeNeoSample
+
+SCRIPT_PATH = Path(__file__).with_name("main.py")
+SETTINGS_TEMPLATE_PATH = Path(__file__).with_name("settings.toml.template")
 
 
 def sample(**overrides: Any) -> HiCubeNeoSample:
-    """Build one complete normalized snapshot with optional overrides."""
+    """Build one deterministic normalized station snapshot."""
 
     values: dict[str, Any] = {
         "observed_at": datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
@@ -55,39 +51,337 @@ def sample(**overrides: Any) -> HiCubeNeoSample:
     return HiCubeNeoSample(**values)
 
 
-def app_settings() -> AppSettings:
-    """Return one representative validated settings object."""
+def write_settings(
+    tmp_path: Path,
+    *,
+    host: str = "192.0.2.1",
+    port: int | None = None,
+    interval_s: float = 10,
+    timeout_s: float = 3,
+) -> Path:
+    """Write one synthetic deployment settings file for a script test."""
 
-    return AppSettings(
-        host="192.0.2.1",
-        port=4840,
-        interval_s=30,
-        timeout_s=10,
+    settings_path = tmp_path / "settings.toml"
+    port_line = "" if port is None else f"port = {port}\n"
+    settings_path.write_text(
+        (
+            f'host = "{host}"\n'
+            f"{port_line}"
+            f"interval_s = {interval_s}\n"
+            f"timeout_s = {timeout_s}\n"
+        ),
+        encoding="utf-8",
+    )
+    return settings_path
+
+
+def write_auth(tmp_path: Path) -> Path:
+    """Write synthetic nonsecret InfluxDB destination values."""
+
+    auth_path = tmp_path / "imaq-secret" / "auth.toml"
+    auth_path.parent.mkdir()
+    auth_path.write_text(
+        """
+[influxdb]
+url = "http://influxdb.example:8086"
+token = "<SYNTHETIC_TEST_TOKEN>"
+org = "lab"
+bucket = "devices"
+verify_ssl = false
+""".strip(),
+        encoding="utf-8",
+    )
+    return auth_path
+
+
+class FakeClient:
+    """Provide ordered source outcomes to one direct-script execution.
+
+    The fake models the synchronous connection, read, reconnect-by-replacement,
+    and cleanup behavior used by the top-level loop. It performs no I/O and can
+    advance a deterministic clock after each read attempt.
+    """
+
+    def __init__(
+        self,
+        outcomes: list[HiCubeNeoSample | Exception],
+        *,
+        close_errors: list[Exception] | None = None,
+        on_read: Callable[[], None] | None = None,
+    ) -> None:
+        """Store queued outcomes and initialize lifecycle counters."""
+
+        self.outcomes = outcomes
+        self.close_errors = close_errors or []
+        self.on_read = on_read
+        self.connected = False
+        self.connect_count = 0
+        self.read_count = 0
+        self.close_count = 0
+
+    @property
+    def is_connected(self) -> bool:
+        """Report whether the fake currently represents an open connection."""
+
+        return self.connected
+
+    def connect(self) -> None:
+        """Record acquisition of one connection."""
+
+        self.connected = True
+        self.connect_count += 1
+
+    def read_sample(self) -> HiCubeNeoSample:
+        """Return or raise the next configured source outcome."""
+
+        self.read_count += 1
+        if self.on_read is not None:
+            self.on_read()
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def close(self) -> None:
+        """Record release and optionally raise a configured cleanup failure."""
+
+        self.connected = False
+        self.close_count += 1
+        if self.close_errors:
+            raise self.close_errors.pop(0)
+
+
+class FakeWriteAPI:
+    """Capture records at the synchronous InfluxDB write boundary."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        """Select write behavior and initialize captured state."""
+
+        self.fail = fail
+        self.writes: list[tuple[str, str, dict[str, object]]] = []
+
+    def write(
+        self,
+        *,
+        bucket: str,
+        org: str,
+        record: dict[str, object],
+    ) -> None:
+        """Capture one record or raise the configured failure."""
+
+        if self.fail:
+            raise RuntimeError("write failed")
+        self.writes.append((bucket, org, record))
+
+
+class FakeInfluxClient:
+    """Model one InfluxDB client and expose cleanup state."""
+
+    def __init__(self, write_api: FakeWriteAPI, options: dict[str, object]) -> None:
+        """Store supplied state and initialize the close counter."""
+
+        self.api = write_api
+        self.options = options
+        self.close_count = 0
+
+    def write_api(self, *, write_options: object) -> FakeWriteAPI:
+        """Return the supplied synchronous write API."""
+
+        assert write_options is not None
+        return self.api
+
+    def close(self) -> None:
+        """Record InfluxDB client cleanup."""
+
+        self.close_count += 1
+
+
+class FakeStopEvent:
+    """Stop a continuous script after deterministic waits."""
+
+    def __init__(self, clock: list[float], *, stop_after_waits: int) -> None:
+        """Share one monotonic clock and configure the wait limit."""
+
+        self.clock = clock
+        self.stop_after_waits = stop_after_waits
+        self.waits: list[float] = []
+        self.requested = False
+
+    def set(self) -> None:
+        """Record an explicit signal-driven stop request."""
+
+        self.requested = True
+
+    def is_set(self) -> bool:
+        """Report a signal request or exhausted wait allowance."""
+
+        return self.requested or len(self.waits) >= self.stop_after_waits
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Record a wait and advance the deterministic clock."""
+
+        assert timeout is not None
+        self.waits.append(timeout)
+        self.clock[0] += timeout
+        return self.is_set()
+
+
+def use_fake_source(
+    monkeypatch: pytest.MonkeyPatch,
+    client: FakeClient,
+) -> list[dict[str, object]]:
+    """Replace source construction and return captured client options."""
+
+    captured: list[dict[str, object]] = []
+
+    def source_factory(**options: object) -> FakeClient:
+        """Capture source options and return the selected fake client."""
+
+        captured.append(options)
+        return client
+
+    monkeypatch.setattr(source_module, "HiCubeNeoClient", source_factory)
+    return captured
+
+
+def use_fake_influx(
+    monkeypatch: pytest.MonkeyPatch,
+    write_api: FakeWriteAPI,
+) -> list[FakeInfluxClient]:
+    """Replace InfluxDB construction and retain every fake client."""
+
+    created: list[FakeInfluxClient] = []
+
+    def influx_factory(**options: object) -> FakeInfluxClient:
+        """Create and retain one fake InfluxDB client."""
+
+        client = FakeInfluxClient(write_api, options)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(influxdb_client, "InfluxDBClient", influx_factory)
+    return created
+
+
+def run_script(
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+) -> tuple[int, dict[str, object]]:
+    """Execute the production file as a script and capture its exit result."""
+
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), *arguments])
+    monkeypatch.setattr(signal, "signal", lambda _number, _handler: None)
+    try:
+        namespace: dict[str, object] = runpy.run_path(
+            str(SCRIPT_PATH), run_name="__main__"
+        )
+    except SystemExit as error:
+        assert isinstance(error.code, int)
+        return error.code, {}
+    return 0, namespace
+
+
+def test_main_is_a_direct_sequential_script() -> None:
+    """Keep orchestration free of classes, functions, and a main wrapper."""
+
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    assert not any(
+        isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(tree)
+    )
+    assert "if __name__" not in source
+    assert "asyncio" not in source
+    assert "await " not in source
+
+
+def test_direct_script_help_preserves_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Expose the three documented options from the direct parser."""
+
+    exit_code, _namespace = run_script(monkeypatch, ["--help"])
+
+    help_text = capsys.readouterr().out
+    assert exit_code == 0
+    assert "--settings" in help_text
+    assert "--once" in help_text
+    assert "--dry-run" in help_text
+
+
+def test_settings_template_is_valid_toml() -> None:
+    """Keep the distributed settings example directly parseable."""
+
+    with SETTINGS_TEMPLATE_PATH.open("rb") as f:
+        values = tomllib.load(f)
+
+    assert values == {
+        "host": "<HOST>",
+        "interval_s": 1,
+        "timeout_s": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "expected_port"),
+    [
+        ("hicube-neo.local", None, 4840),
+        ("2001:db8::20", 3020, 3020),
+    ],
+)
+def test_direct_script_loads_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    port: int | None,
+    expected_port: int,
+) -> None:
+    """Read trusted local settings directly into source construction."""
+
+    settings_path = write_settings(tmp_path, host=host, port=port, interval_s=30)
+    captured = use_fake_source(monkeypatch, FakeClient([sample()]))
+
+    exit_code, namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
+    assert exit_code == 0
+    assert captured == [{"host": host, "port": expected_port, "timeout_s": 3}]
+    assert namespace["INTERVAL_s"] == 30
+    assert namespace["MEASUREMENT"] == "pfeiffer_hicube_neo"
+    assert namespace["EX_THRESHOLD"] == 3
 
-def test_runtime_contract_is_synchronous() -> None:
-    """Prevent async callables from returning to the source or relay lifecycle."""
 
-    functions = (
-        HiCubeNeoClient.connect,
-        HiCubeNeoClient.read_sample,
-        HiCubeNeoClient.close,
-        InfluxDBWriter.write,
-        InfluxDBWriter.close,
-        SnapshotCollector.poll_once,
-        SnapshotCollector.run_cycle,
-        SnapshotCollector.run,
-        run_application,
+def test_direct_script_maps_complete_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Map identity, every field, types, and acquisition time without drift."""
+
+    settings_path = write_settings(tmp_path)
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    source_client = FakeClient([sample()])
+    write_api = FakeWriteAPI()
+    use_fake_source(monkeypatch, source_client)
+    created = use_fake_influx(monkeypatch, write_api)
+
+    exit_code, _namespace = run_script(
+        monkeypatch, ["--settings", str(settings_path), "--once"]
     )
-    assert all(not inspect.iscoroutinefunction(function) for function in functions)
 
-
-def test_build_influx_record_maps_exact_station_schema() -> None:
-    """Protect the complete Grafana-visible measurement, tags, and fields."""
-
-    record = build_influx_record(sample())
-
+    assert exit_code == 0
+    bucket, org, record = write_api.writes[0]
+    assert (bucket, org) == ("devices", "lab")
+    assert created[0].options == {
+        "url": "http://influxdb.example:8086",
+        "token": "<SYNTHETIC_TEST_TOKEN>",
+        "org": "lab",
+        "verify_ssl": False,
+    }
     assert record == {
         "measurement": "pfeiffer_hicube_neo",
         "tags": {"Serial number": "SN123456"},
@@ -111,639 +405,262 @@ def test_build_influx_record_maps_exact_station_schema() -> None:
         },
         "time": sample().observed_at,
     }
+    assert source_client.close_count == 1
+    assert created[0].close_count == 1
 
 
-def test_build_influx_record_converts_mbar_to_torr() -> None:
-    """Convert the verified PVViewer mbar value before naming it as Torr."""
-
-    fields = build_influx_record(sample(g1_pressure_mbar=1.0))["fields"]
-
-    assert fields["G1 Pressure[Torr]"] == pytest.approx(760.0 / 1013.25)
-    assert "G1 Pressure[mbar]" not in fields
-
-
-def test_build_influx_record_omits_missing_optional_fields() -> None:
-    """Omit absent optional source attributes without renaming other fields."""
-
-    record = build_influx_record(
-        sample(p1_drive_current_a=None, p1_error_code=None),
-    )
-
-    assert "P1 Drive Current[A]" not in record["fields"]
-    assert "P1 Error Code" not in record["fields"]
-    assert record["fields"]["P1 Actual Speed[Hz]"] == 1000.0
-
-
-def test_build_influx_record_rejects_empty_or_naive_sample() -> None:
-    """Reject records without fields and timestamps without timezone context."""
-
-    empty = HiCubeNeoSample(
-        observed_at=datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
-        serial_number="SN123456",
-    )
-    with pytest.raises(EmptySampleError):
-        build_influx_record(empty)
-
-    naive = sample(observed_at=datetime(2026, 1, 2, 3, 4))
-    with pytest.raises(ValueError, match="timezone-aware"):
-        build_influx_record(naive)
-
-
-def test_load_settings_accepts_only_deployment_values(tmp_path: Path) -> None:
-    """Load the required settings and apply the default OPC UA port."""
-
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        """
-host = "192.0.2.1"
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
-    )
-
-    settings = load_settings(settings_path)
-
-    assert settings == AppSettings(
-        host="192.0.2.1",
-        port=4840,
-        interval_s=30,
-        timeout_s=10,
-    )
-
-
-def test_settings_template_is_valid_toml() -> None:
-    """Keep the tracked three-setting example syntactically copyable."""
-
-    with Path("settings.toml.template").open("rb") as file:
-        values = tomllib.load(file)
-
-    assert values == {
-        "host": "<HOST>",
-        "interval_s": 1,
-        "timeout_s": 1,
-    }
-
-
-@pytest.mark.parametrize(
-    ("configured_host", "expected_host"),
-    [
-        ("192.0.2.1", "192.0.2.1"),
-        ("2001:0db8::1", "2001:db8::1"),
-        ("hicube-neo.local", "hicube-neo.local"),
-    ],
-)
-def test_load_settings_accepts_hostname_or_ip_literal(
+def test_direct_script_omits_unavailable_optional_fields(
     tmp_path: Path,
-    configured_host: str,
-    expected_host: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Accept a hostname, IPv4 literal, or bare IPv6 literal as the host."""
+    """Omit unavailable optional Values without renaming remaining fields."""
 
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        f"""
-host = "{configured_host}"
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
+    settings_path = write_settings(tmp_path)
+    client = FakeClient(
+        [sample(p1_error_code=None, p1_drive_current_a=None, p2_error_code=None)]
+    )
+    use_fake_source(monkeypatch, client)
+
+    exit_code, namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    settings = load_settings(settings_path)
-
-    assert settings.host == expected_host
-    assert settings.port == 4840
-
-
-def test_load_settings_accepts_optional_port(tmp_path: Path) -> None:
-    """Use an explicit validated port instead of the OPC UA default."""
-
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        """
-host = "hicube-neo.local"
-port = 3020
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
-    )
-
-    settings = load_settings(settings_path)
-
-    assert settings.host == "hicube-neo.local"
-    assert settings.port == 3020
+    assert exit_code == 0
+    fields = namespace["fields"]
+    assert isinstance(fields, dict)
+    assert "P1 Error Code" not in fields
+    assert "P1 Drive Current[A]" not in fields
+    assert "P2 Error Code" not in fields
+    assert fields["P1 Actual Speed[Hz]"] == 1000.0
 
 
-@pytest.mark.parametrize(
-    ("host_value", "message"),
-    [
-        ('"opc.tcp://192.0.2.1"', "host"),
-        ('"device.local:3020"', "settings.port"),
-        ('"[2001:db8::1]"', "host"),
-        ('"bad host"', "hostname"),
-        ('""', "host"),
-    ],
-)
-def test_load_settings_rejects_invalid_host(
+def test_dry_run_skips_auth_and_influx_client(
     tmp_path: Path,
-    host_value: str,
-    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Reject schemes, embedded ports, brackets, and malformed hostnames."""
+    """Read the real source seam without credentials or InfluxDB construction."""
 
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        f"""
-host = {host_value}
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
+    settings_path = write_settings(tmp_path)
+    client = FakeClient([sample()])
+    use_fake_source(monkeypatch, client)
+
+    def fail_influx_client(**_options: object) -> object:
+        """Fail if dry-run constructs an InfluxDB client."""
+
+        raise AssertionError("dry-run constructed InfluxDB")
+
+    monkeypatch.setattr(influxdb_client, "InfluxDBClient", fail_influx_client)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    with pytest.raises(ConfigurationError, match=message):
-        load_settings(settings_path)
+    assert exit_code == 0
+    assert "dry-run record, not uploaded:" in capsys.readouterr().out
+    assert client.connect_count == 1
+    assert client.close_count == 1
 
 
-def test_load_settings_rejects_legacy_ip_address_key(tmp_path: Path) -> None:
-    """Require the new host key instead of silently accepting the old contract."""
-
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        """
-ip_address = "192.0.2.1"
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ConfigurationError, match="ip_address"):
-        load_settings(settings_path)
-
-
-@pytest.mark.parametrize("port_value", [True, 0, 65536, 4840.0, "4840"])
-def test_load_settings_rejects_invalid_port(
+def test_source_failure_closes_connection_and_retries_once(
     tmp_path: Path,
-    port_value: object,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Require an integer TCP port in the valid range when one is supplied."""
+    """Replace one failed OPC UA session before a successful local retry."""
 
-    rendered_port = str(port_value).lower() if isinstance(port_value, bool) else repr(port_value)
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        f"""
-host = "192.0.2.1"
-port = {rendered_port}
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
+    settings_path = write_settings(tmp_path)
+    client = FakeClient([TimeoutError("first"), sample()])
+    use_fake_source(monkeypatch, client)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    with pytest.raises(ConfigurationError, match="port"):
-        load_settings(settings_path)
+    assert exit_code == 0
+    assert client.connect_count == 2
+    assert client.read_count == 2
+    assert client.close_count == 2
 
 
-@pytest.mark.parametrize(
-    ("key", "value", "message"),
-    [
-        ("interval_s", "true", "interval_s"),
-        ("interval_s", "0", "positive"),
-        ("timeout_s", "0", "positive"),
-    ],
-)
-def test_load_settings_rejects_invalid_number(
+def test_recovery_continues_after_source_cleanup_failure(
     tmp_path: Path,
-    key: str,
-    value: str,
-    message: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject nonnumeric or nonpositive interval and timeout values."""
+    """Do not lose the one retry when stale-session cleanup itself fails."""
 
-    numbers = {"interval_s": "30", "timeout_s": "10"}
-    numbers[key] = value
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        f"""
-host = "192.0.2.1"
-interval_s = {numbers['interval_s']}
-timeout_s = {numbers['timeout_s']}
-""".strip(),
-        encoding="utf-8",
+    settings_path = write_settings(tmp_path)
+    client = FakeClient(
+        [TimeoutError("first"), sample()],
+        close_errors=[OSError("disconnect failed")],
+    )
+    use_fake_source(monkeypatch, client)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    with pytest.raises(ConfigurationError, match=message):
-        load_settings(settings_path)
+    assert exit_code == 0
+    assert client.connect_count == 2
+    assert client.read_count == 2
+    assert client.close_count == 2
 
 
-def test_load_influx_config_separates_client_options_and_bucket(
+def test_one_shot_unresolved_failure_exits_nonzero_and_cleans_up(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep the bucket out of client construction while retaining extra options."""
+    """Fail one-shot after its local retry and release the source."""
 
-    auth_path = tmp_path / "auth.toml"
-    auth_path.write_text(
-        """
-[influxdb]
-url = "https://influx.example.invalid"
-token = "test-token"
-org = "test-org"
-bucket = "test-bucket"
-timeout = 15000
-""".strip(),
-        encoding="utf-8",
+    settings_path = write_settings(tmp_path)
+    client = FakeClient([TimeoutError("first"), TimeoutError("retry")])
+    use_fake_source(monkeypatch, client)
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    config = load_influx_config(auth_path)
+    assert exit_code == 1
+    assert client.connect_count == 2
+    assert client.read_count == 2
+    assert client.close_count == 2
 
-    assert config == InfluxConfig(
-        client_options={
-            "url": "https://influx.example.invalid",
-            "token": "test-token",
-            "org": "test-org",
-            "timeout": 15000,
-        },
-        org="test-org",
-        bucket="test-bucket",
+
+def test_lifetime_failure_count_does_not_reset_after_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reach the cumulative threshold despite a successful middle cycle."""
+
+    settings_path = write_settings(tmp_path, interval_s=1)
+    client = FakeClient(
+        [
+            TimeoutError("cycle one"),
+            TimeoutError("cycle one retry"),
+            sample(),
+            TimeoutError("cycle three"),
+            RuntimeError("cycle three retry"),
+            TimeoutError("cycle four"),
+            RuntimeError("cycle four retry"),
+        ]
+    )
+    stop_event = FakeStopEvent([0.0], stop_after_waits=99)
+    use_fake_source(monkeypatch, client)
+    monkeypatch.setattr(threading, "Event", lambda: stop_event)
+
+    exit_code, _namespace = run_script(
+        monkeypatch, ["--settings", str(settings_path), "--dry-run"]
     )
 
+    assert exit_code == 1
+    assert "(3/3 lifetime)" in capsys.readouterr().err
+    assert client.connect_count == 4
+    assert client.read_count == 7
+    assert client.close_count == 4
 
-def test_influx_writer_passes_record_options_and_closes(monkeypatch: Any) -> None:
-    """Use the SDK synchronous write API directly and close its owner."""
 
-    state: dict[str, Any] = {}
+def test_scheduler_uses_cycle_start_deadlines_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subtract work time from waits, avoid overlap, and close the source."""
 
-    class FakeWriteApi:
-        """Capture one synchronous SDK write."""
+    settings_path = write_settings(tmp_path, interval_s=10)
+    clock = [0.0]
+    durations = [2.0, 3.0]
 
-        def write(self, **kwargs: Any) -> None:
-            """Record the exact write arguments."""
+    def advance_work() -> None:
+        """Advance the fake clock by the current read duration."""
 
-            state["write"] = kwargs
+        clock[0] += durations.pop(0)
 
-    class FakeInfluxClient:
-        """Capture construction, synchronous API selection, and cleanup.
+    def monotonic() -> float:
+        """Return the deterministic monotonic cycle clock."""
 
-        The fake records SDK-facing arguments in shared test state and returns
-        a local write API. It never reads credentials from disk, opens a
-        network connection, or sends an InfluxDB request.
-        """
+        return clock[0]
 
-        def __init__(self, **kwargs: Any) -> None:
-            """Record client options without network access."""
+    client = FakeClient([sample(), sample()], on_read=advance_work)
+    stop_event = FakeStopEvent(clock, stop_after_waits=2)
+    use_fake_source(monkeypatch, client)
+    monkeypatch.setattr(threading, "Event", lambda: stop_event)
+    monkeypatch.setattr(time, "monotonic", monotonic)
 
-            state["client_options"] = kwargs
-
-        def write_api(self, *, write_options: Any) -> FakeWriteApi:
-            """Return a fake API after recording synchronous mode."""
-
-            state["write_options"] = write_options
-            return FakeWriteApi()
-
-        def close(self) -> None:
-            """Record client cleanup."""
-
-            state["closed"] = True
-
-    monkeypatch.setattr("main.influxdb_client.InfluxDBClient", FakeInfluxClient)
-
-    config = InfluxConfig(
-        client_options={"url": "https://example.invalid", "token": "token"},
-        org="org",
-        bucket="bucket",
+    exit_code, _namespace = run_script(
+        monkeypatch, ["--settings", str(settings_path), "--dry-run"]
     )
-    writer = InfluxDBWriter(config)
-    record = {"measurement": "pfeiffer_hicube_neo", "fields": {"value": 1.0}}
 
-    assert writer.write(record) is True
-    writer.close()
-
-    assert state == {
-        "client_options": {
-            "url": "https://example.invalid",
-            "token": "token",
-        },
-        "write_options": SYNCHRONOUS,
-        "write": {
-            "bucket": "bucket",
-            "org": "org",
-            "record": record,
-        },
-        "closed": True,
-    }
+    assert exit_code == 0
+    assert stop_event.waits == [8.0, 7.0]
+    assert client.close_count == 1
 
 
-class FakeClient:
-    """Provide deterministic synchronous source reads and lifecycle counts.
+def test_write_failure_exits_nonzero_and_closes_every_resource(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release source and InfluxDB client after a one-shot write failure."""
 
-    Ordered entries model successful samples or transport failures. Connection
-    state and call counters let recovery tests distinguish the first attempt,
-    immediate replacement connection, retry, and final cleanup.
-    """
+    settings_path = write_settings(tmp_path)
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    source_client = FakeClient([sample()])
+    write_api = FakeWriteAPI(fail=True)
+    use_fake_source(monkeypatch, source_client)
+    created = use_fake_influx(monkeypatch, write_api)
 
-    def __init__(
-        self,
-        reads: list[HiCubeNeoSample | Exception],
-        *,
-        close_errors: list[Exception] | None = None,
-    ) -> None:
-        """Configure ordered read results and optional cleanup errors."""
+    exit_code, _namespace = run_script(
+        monkeypatch, ["--settings", str(settings_path), "--once"]
+    )
 
-        self.reads = reads
-        self.close_errors = close_errors or []
-        self.connect_calls = 0
-        self.close_calls = 0
-        self.read_calls = 0
-        self.is_connected = False
-
-    def connect(self) -> None:
-        """Record connection and mark the fake source available."""
-
-        self.connect_calls += 1
-        self.is_connected = True
-
-    def read_sample(self) -> HiCubeNeoSample:
-        """Return or raise the next configured read result."""
-
-        self.read_calls += 1
-        result = self.reads.pop(0)
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    def close(self) -> None:
-        """Record cleanup, clear connection state, and raise when configured."""
-
-        self.close_calls += 1
-        self.is_connected = False
-        if self.close_errors:
-            raise self.close_errors.pop(0)
-
-
-class FakeWriter:
-    """Capture synchronous records and optional write failures.
-
-    The configurable Boolean result distinguishes upload from dry-run behavior,
-    while a persistent exception models an unresolved InfluxDB failure. Cleanup
-    calls are counted independently from writes for lifecycle assertions.
-    """
-
-    def __init__(self, *, result: bool = True, error: Exception | None = None) -> None:
-        """Configure upload reporting or one persistent write error."""
-
-        self.result = result
-        self.error = error
-        self.records: list[dict[str, Any]] = []
-        self.close_calls = 0
-
-    def write(self, record: dict[str, Any]) -> bool:
-        """Capture a record or raise the configured error."""
-
-        if self.error is not None:
-            raise self.error
-        self.records.append(record)
-        return self.result
-
-    def close(self) -> None:
-        """Record writer cleanup."""
-
-        self.close_calls += 1
-
-
-def test_source_failure_gets_one_reconnect_and_retry() -> None:
-    """Retry one source failure only after replacing its connection."""
-
-    client = FakeClient([OSError("first"), sample()])
-    writer = FakeWriter()
-    collector = SnapshotCollector(app_settings(), client, writer)
-
-    record = collector.poll_once(1)
-
-    assert record["measurement"] == "pfeiffer_hicube_neo"
-    assert client.connect_calls == 2
-    assert client.close_calls == 1
-    assert client.read_calls == 2
-    assert len(writer.records) == 1
+    assert exit_code == 1
+    assert source_client.close_count == 1
+    assert created[0].close_count == 1
 
 
 def test_uploaded_snapshot_log_includes_representative_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Show key station readings after a synchronous upload succeeds."""
+    """Keep the user-selected concise snapshot summary after upload."""
 
-    collector = SnapshotCollector(app_settings(), FakeClient([sample()]), FakeWriter())
+    settings_path = write_settings(tmp_path)
+    write_auth(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    use_fake_source(monkeypatch, FakeClient([sample()]))
+    use_fake_influx(monkeypatch, FakeWriteAPI())
 
-    collector.poll_once(7)
+    exit_code, _namespace = run_script(
+        monkeypatch, ["--settings", str(settings_path), "--once"]
+    )
 
     output = capsys.readouterr().out
+    assert exit_code == 0
     assert (
-        "Iteration 7: uploaded one snapshot: "
-        "G1 Pressure=9.00074e-07 Torr, P1 Speed=1000 Hz, "
-        "P1 Error Code=000000, P2 Speed=30 Hz, P2 Error Code=000000"
+        "Iteration 1: G1 Pressure=9.00074e-07 Torr, P1 Speed=1000 Hz, "
+        "P1 Error Code=000000, P2 Speed=30 Hz, P2 Error Code=000000, and more."
     ) in output
 
 
-def test_cleanup_failure_does_not_skip_the_source_retry() -> None:
-    """Continue the one replacement attempt after failed source cleanup."""
-
-    client = FakeClient(
-        [OSError("first read"), sample()],
-        close_errors=[OSError("disconnect failed")],
-    )
-    writer = FakeWriter()
-    collector = SnapshotCollector(app_settings(), client, writer)
-
-    collector.poll_once(1)
-
-    assert client.close_calls == 1
-    assert client.connect_calls == 2
-    assert client.read_calls == 2
-    assert len(writer.records) == 1
-
-
-def test_lifetime_failures_do_not_reset_after_success() -> None:
-    """Retain cumulative unresolved failures across a successful cycle."""
-
-    client = FakeClient(
-        [
-            OSError("a1"),
-            OSError("a2"),
-            sample(),
-            OSError("b1"),
-            OSError("b2"),
-        ]
-    )
-    writer = FakeWriter()
-    collector = SnapshotCollector(
-        app_settings(),
-        client,
-        writer,
-        exception_threshold=2,
-    )
-
-    assert collector.run_cycle(1) is False
-    assert collector.lifetime_exception_count == 1
-    assert collector.run_cycle(2) is True
-    assert collector.lifetime_exception_count == 1
-    with pytest.raises(OSError, match="b2"):
-        collector.run_cycle(3)
-    assert collector.lifetime_exception_count == 2
-
-
-def test_run_closes_source_and_writer_after_failure() -> None:
-    """Close both owned resources after a fatal one-shot write failure."""
-
-    client = FakeClient([sample()])
-    writer = FakeWriter(error=RuntimeError("write failed"))
-    collector = SnapshotCollector(app_settings(), client, writer)
-
-    with pytest.raises(RuntimeError, match="write failed"):
-        collector.run(once=True, stop_event=threading.Event())
-
-    assert client.close_calls == 1
-    assert writer.close_calls == 1
-
-
-def test_writer_failure_counts_toward_lifetime_threshold() -> None:
-    """Count unresolved write failures with source failures at one threshold."""
-
-    client = FakeClient([sample(), sample()])
-    writer = FakeWriter(error=RuntimeError("write failed"))
-    collector = SnapshotCollector(
-        app_settings(),
-        client,
-        writer,
-        exception_threshold=2,
-    )
-
-    assert collector.run_cycle(1) is False
-    with pytest.raises(RuntimeError, match="write failed"):
-        collector.run_cycle(2)
-    assert collector.lifetime_exception_count == 2
-
-
-def test_writer_closes_even_when_source_close_fails() -> None:
-    """Always close the writer when final source cleanup raises."""
-
-    class CloseFailingClient(FakeClient):
-        """Raise after performing ordinary fake source cleanup.
-
-        The subclass preserves base connection-state and call-count behavior,
-        then exposes the cleanup error. It verifies that writer cleanup remains
-        in the collector's ``finally`` path when source shutdown fails.
-        """
-
-        def close(self) -> None:
-            """Record cleanup and then expose a source close failure."""
-
-            super().close()
-            raise OSError("source close failed")
-
-    client = CloseFailingClient([sample()])
-    writer = FakeWriter()
-    collector = SnapshotCollector(app_settings(), client, writer)
-
-    with pytest.raises(OSError, match="source close failed"):
-        collector.close()
-    assert writer.close_calls == 1
-
-
-def test_dry_run_does_not_construct_influx_writer_or_read_auth(
+def test_naive_timestamp_fails_one_shot_and_cleans_up(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exercise the real source seam while keeping credentials and writes unused."""
+    """Reject a source timestamp without timezone context."""
 
-    settings_path = tmp_path / "settings.toml"
-    settings_path.write_text(
-        """
-host = "192.0.2.1"
-interval_s = 30
-timeout_s = 10
-""".strip(),
-        encoding="utf-8",
-    )
-    fake_client = FakeClient([sample()])
+    settings_path = write_settings(tmp_path)
+    client = FakeClient([sample(observed_at=datetime(2026, 1, 2, 3, 4))])
+    use_fake_source(monkeypatch, client)
 
-    def client_factory(**kwargs: Any) -> FakeClient:
-        """Validate source construction and return the fake source."""
-
-        assert kwargs == {
-            "host": "192.0.2.1",
-            "port": 4840,
-            "timeout_s": 10.0,
-        }
-        return fake_client
-
-    def writer_factory(_: Any) -> FakeWriter:
-        """Fail if dry-run attempts to construct an InfluxDB writer."""
-
-        raise AssertionError("dry-run constructed an InfluxDB writer")
-
-    args = argparse.Namespace(
-        settings=settings_path,
-        once=True,
-        dry_run=True,
-    )
-    result = run_application(
-        args,
-        client_factory=client_factory,
-        writer_factory=writer_factory,
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
-    assert result == 0
-    assert fake_client.read_calls == 1
-    assert fake_client.close_calls == 1
-
-
-def test_next_poll_deadline_uses_cycle_start_and_recovers_from_overrun() -> None:
-    """Preserve cycle-start deadlines and skip catch-up overlap after overrun."""
-
-    assert next_poll_deadline(previous=10, now=12, interval_s=5) == 15
-    assert next_poll_deadline(previous=10, now=17, interval_s=5) == 22
-
-
-def test_continuous_run_stops_and_cleans_up_without_an_extra_poll() -> None:
-    """Wake from the event and exit without starting a second cycle."""
-
-    class StoppingWriter(FakeWriter):
-        """Request collector shutdown after processing the first record.
-
-        The inherited writer still captures the mapped point before setting the
-        shared event. This models a signal arriving at the end of a cycle and
-        proves that continuous mode exits without an extra poll.
-        """
-
-        def __init__(self, stop_event: threading.Event) -> None:
-            """Bind the event that the first write will set."""
-
-            super().__init__()
-            self.stop_event = stop_event
-
-        def write(self, record: dict[str, Any]) -> bool:
-            """Capture the record and request a graceful stop."""
-
-            result = super().write(record)
-            self.stop_event.set()
-            return result
-
-    stop_event = threading.Event()
-    client = FakeClient([sample()])
-    writer = StoppingWriter(stop_event)
-    collector = SnapshotCollector(app_settings(), client, writer)
-
-    collector.run(once=False, stop_event=stop_event)
-
-    assert client.read_calls == 1
-    assert client.close_calls == 1
-    assert writer.close_calls == 1
-
-
-def test_dry_run_writer_returns_false_and_closes() -> None:
-    """Keep the dry-run writer synchronous and resource-free."""
-
-    writer = DryRunWriter()
-    assert writer.write({"measurement": "test"}) is False
-    writer.close()
+    assert exit_code == 1
+    assert client.close_count == 1
