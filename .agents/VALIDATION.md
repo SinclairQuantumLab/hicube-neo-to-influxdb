@@ -635,3 +635,35 @@ Current offline checks:
 
 No live device access, real CSV upload, InfluxDB request/query, credential
 inspection, Supervisor action, or service activation was performed.
+
+## 2026-08-31 optional split local stream logs
+
+At the user's direction, `main.py` now accepts `--local-log`. The option tees
+the existing terminal output to separate ignored append-only files at
+`logs/hicube-neo-to-influxdb_out.log` and
+`logs/hicube-neo-to-influxdb_err.log`. It does not add a settings key or a
+measurement-data logger, and the default no-option behavior is unchanged. The
+supplied Supervisor configurations retain their existing separate rotating
+stdout/stderr logs and do not enable the app-level option.
+
+The current default branches of all eleven accessible Sinclair relays were
+rechecked. Ten rely on process-manager stdout/stderr capture; Pico TC-08 is the
+only app with its own configurable measurement/error data logs, which were not
+copied because they serve a different acquisition workflow. The target keeps
+its direct sequential `main.py`; the small reusable tee lifecycle is isolated
+in `supervisor/supervisor_helper.py`.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **82 passed**.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- `main.py --help` exposes `--local-log`, and the whole-script test confirms
+  terminal teeing, stream separation, append behavior across two runs, and
+  cleanup.
+- `git diff --check`: passed.
+- The canonical skill package contains no strict-audit executable, so that
+  requested check was unavailable.
+
+No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
+inspection, Supervisor action, or service activation was performed.

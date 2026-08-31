@@ -300,7 +300,7 @@ def test_direct_script_help_preserves_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Expose the three documented options from the direct parser."""
+    """Expose the four documented options from the direct parser."""
 
     exit_code, _namespace = run_script(monkeypatch, ["--help"])
 
@@ -309,6 +309,7 @@ def test_direct_script_help_preserves_cli(
     assert "--settings" in help_text
     assert "--once" in help_text
     assert "--dry-run" in help_text
+    assert "--local-log" in help_text
 
 
 def test_settings_template_is_valid_toml() -> None:
@@ -645,6 +646,45 @@ def test_uploaded_snapshot_log_includes_representative_values(
         "Iteration 1: G1 Pressure=9.00074e-07 Torr, P1 Speed=1000 Hz, "
         "P1 Error Code=000000, P2 Speed=30 Hz, P2 Error Code=000000, and more."
     ) in output
+
+
+def test_local_log_tees_stdout_and_stderr_to_separate_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Keep terminal output while appending each stream to its own local file."""
+
+    settings_path = write_settings(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    use_fake_source(monkeypatch, FakeClient([TimeoutError("first"), sample()]))
+
+    exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run", "--local-log"],
+    )
+    use_fake_source(monkeypatch, FakeClient([sample()]))
+    second_exit_code, _namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once", "--dry-run", "--local-log"],
+    )
+
+    captured = capsys.readouterr()
+    stdout_log = (
+        tmp_path / "logs" / "hicube-neo-to-influxdb_out.log"
+    ).read_text(encoding="utf-8")
+    stderr_log = (
+        tmp_path / "logs" / "hicube-neo-to-influxdb_err.log"
+    ).read_text(encoding="utf-8")
+
+    assert exit_code == 0
+    assert second_exit_code == 0
+    assert "dry-run record, not uploaded:" in captured.out
+    assert stdout_log.count("dry-run record, not uploaded:") == 2
+    assert "WARNING Source read failed" in captured.err
+    assert "WARNING Source read failed" in stderr_log
+    assert "WARNING Source read failed" not in stdout_log
+    assert "dry-run record, not uploaded:" not in stderr_log
 
 
 def test_naive_timestamp_fails_one_shot_and_cleans_up(

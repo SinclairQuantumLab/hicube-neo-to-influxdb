@@ -89,6 +89,15 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     uv run python main.py --settings settings.toml
     ```
 
+Add `--local-log` to any relay command to keep local copies while retaining the
+terminal output. The app appends stdout to
+`logs/hicube-neo-to-influxdb_out.log` and stderr to
+`logs/hicube-neo-to-influxdb_err.log`:
+
+```bash
+uv run python main.py --settings settings.toml --local-log
+```
+
 The first polling cycle starts immediately. `interval_s` controls the time
 between cycle starts, while `timeout_s` limits one OPC UA connection or request.
 If a source operation fails, the relay closes the session, reconnects
@@ -97,9 +106,11 @@ process so Supervisor can restart it. Successful cycles do not reset that
 counter.
 
 Stop a foreground process with `Ctrl+C`. The relay closes its OPC UA and
-InfluxDB clients during normal shutdown and signal handling. Supervisor owns the
-continuous-process stdout and stderr logs. After each successful upload, stdout
-shows G1 pressure plus the P1/P2 speeds and error codes.
+InfluxDB clients during normal shutdown and signal handling. The supplied
+Supervisor configurations already capture and rotate stdout and stderr
+separately, so `--local-log` is mainly useful for direct runs. After each
+successful upload, stdout shows G1 pressure plus the P1/P2 speeds and error
+codes.
 
 ## Data written to InfluxDB
 

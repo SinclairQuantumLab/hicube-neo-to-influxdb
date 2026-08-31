@@ -68,8 +68,10 @@ explicitly authorizes that external action after reviewing a current dry-run.
 - One unresolved source failure receives one reconnect and retry. Lifetime
   failures do not reset after success and raise at the configured threshold.
 - Multi-device mode is false. One batch read becomes one station-wide point.
-- Optional local measurement logging is intentionally absent; Supervisor owns
-  stdout/stderr logs. Protocol notes are enabled.
+- `main.py --local-log` optionally tees stdout and stderr to separate ignored
+  files under `logs/` while preserving terminal output. It is not a separate
+  measurement-data logger; Supervisor still owns and rotates service logs.
+  Protocol notes are enabled.
 - Do not add unverified P1/P2 semantic roles, P1C1 configuration values, or the
   uncharacterized `P1_STATUS`/`P2_STATUS` nodes to the schema.
 - Keep `README.md` as a self-contained operator manual. Reconcile every CLI,

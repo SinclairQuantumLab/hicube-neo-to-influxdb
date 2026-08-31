@@ -13,12 +13,12 @@ import influxdb_client
 from influxdb_client.client.write_api import SYNCHRONOUS
 
 from hicube_neo_client import OPC_UA_PORT, HiCubeNeoClient
-from supervisor.supervisor_helper import log, log_error, log_warn
-
-print()
-print("----- Pfeiffer HiCube Neo -> InfluxDB uploader -----")
-print()
-
+from supervisor.supervisor_helper import (
+    LocalLogCapture,
+    log,
+    log_error,
+    log_warn,
+)
 
 # >>>>> app configuration >>>>>
 
@@ -31,6 +31,11 @@ PARSER = argparse.ArgumentParser(description="Relay Pfeiffer HiCube Neo to Influ
 PARSER.add_argument("--settings", type=Path, default=Path("settings.toml"))
 PARSER.add_argument("--once", action="store_true")
 PARSER.add_argument("--dry-run", action="store_true")
+PARSER.add_argument(
+    "--local-log",
+    action="store_true",
+    help="also append stdout and stderr to separate files under ./logs",
+)
 ARGS = PARSER.parse_args()
 
 SETTINGS_PATH = ARGS.settings.expanduser().resolve()
@@ -42,15 +47,6 @@ HOST = SETTINGS["host"]
 PORT = SETTINGS.get("port", OPC_UA_PORT)
 TIMEOUT_s = SETTINGS["timeout_s"]
 # <<< load & parse config files <<<
-
-print(
-    f"Polling interval = {INTERVAL_s} s, "
-    f"exception threshold = {EX_THRESHOLD}."
-)
-print(f"HiCube Neo = {HOST}:{PORT}.")
-print(f"Settings file = {SETTINGS_PATH}.")
-print(f"InfluxDB upload = {'disabled (dry-run)' if ARGS.dry_run else 'enabled'}.")
-print()
 
 # <<<<< app configuration <<<<<
 
@@ -86,6 +82,26 @@ HICUBE_NEO_CLIENT = HiCubeNeoClient(
     timeout_s=TIMEOUT_s,
 )
 # <<< HiCube Neo connection <<<
+
+
+LOCAL_LOG_CAPTURE = None
+if ARGS.local_log:
+    LOCAL_LOG_CAPTURE = LocalLogCapture(Path("logs"), "hicube-neo-to-influxdb")
+
+print()
+print("----- Pfeiffer HiCube Neo -> InfluxDB uploader -----")
+print()
+print(
+    f"Polling interval = {INTERVAL_s} s, "
+    f"exception threshold = {EX_THRESHOLD}."
+)
+print(f"HiCube Neo = {HOST}:{PORT}.")
+print(f"Settings file = {SETTINGS_PATH}.")
+print(f"InfluxDB upload = {'disabled (dry-run)' if ARGS.dry_run else 'enabled'}.")
+if LOCAL_LOG_CAPTURE is not None:
+    print(f"Local stdout log = {LOCAL_LOG_CAPTURE.stdout_path}.")
+    print(f"Local stderr log = {LOCAL_LOG_CAPTURE.stderr_path}.")
+print()
 
 
 exit_code = 0
@@ -237,6 +253,8 @@ finally:
     except Exception as ex:
         log_warn(f"InfluxDB client cleanup failed: {type(ex).__name__}: {ex}")
     print("Done")
+    if LOCAL_LOG_CAPTURE is not None:
+        LOCAL_LOG_CAPTURE.close()
 
 if exit_code:
     raise SystemExit(exit_code)
