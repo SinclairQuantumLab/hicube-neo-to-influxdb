@@ -58,6 +58,8 @@ def write_settings(
     port: int | None = None,
     interval_s: float = 10,
     timeout_s: float = 3,
+    enable_influxdb_upload: bool = True,
+    enable_local_logging: bool = False,
 ) -> Path:
     """Write one synthetic deployment settings file for a script test."""
 
@@ -69,6 +71,8 @@ def write_settings(
             f"{port_line}"
             f"interval_s = {interval_s}\n"
             f"timeout_s = {timeout_s}\n"
+            f"enable_influxdb_upload = {str(enable_influxdb_upload).lower()}\n"
+            f"enable_local_logging = {str(enable_local_logging).lower()}\n"
         ),
         encoding="utf-8",
     )
@@ -300,7 +304,7 @@ def test_direct_script_help_preserves_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Expose the four documented options from the direct parser."""
+    """Expose the three documented options from the direct parser."""
 
     exit_code, _namespace = run_script(monkeypatch, ["--help"])
 
@@ -309,7 +313,7 @@ def test_direct_script_help_preserves_cli(
     assert "--settings" in help_text
     assert "--once" in help_text
     assert "--dry-run" in help_text
-    assert "--local-log" in help_text
+    assert "--local-log" not in help_text
 
 
 def test_settings_template_is_valid_toml() -> None:
@@ -322,6 +326,8 @@ def test_settings_template_is_valid_toml() -> None:
         "host": "<HOST>",
         "interval_s": 1,
         "timeout_s": 1,
+        "enable_influxdb_upload": True,
+        "enable_local_logging": False,
     }
 
 
@@ -354,6 +360,8 @@ def test_direct_script_loads_settings(
     assert namespace["INTERVAL_s"] == 30
     assert namespace["MEASUREMENT"] == "pfeiffer_hicube_neo"
     assert namespace["EX_THRESHOLD"] == 3
+    assert namespace["INFLUXDB_UPLOAD_ENABLED"] is False
+    assert namespace["LOCAL_LOGGING_ENABLED"] is False
 
 
 def test_direct_script_maps_complete_schema(
@@ -436,14 +444,15 @@ def test_direct_script_omits_unavailable_optional_fields(
     assert fields["P1 Actual Speed[Hz]"] == 1000.0
 
 
-def test_dry_run_skips_auth_and_influx_client(
+def test_dry_run_bypasses_upload_and_local_logging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Read the real source seam without credentials or InfluxDB construction."""
+    """Override both enabled settings without credentials, upload, or log files."""
 
-    settings_path = write_settings(tmp_path)
+    settings_path = write_settings(tmp_path, enable_local_logging=True)
+    monkeypatch.chdir(tmp_path)
     client = FakeClient([sample()])
     use_fake_source(monkeypatch, client)
 
@@ -454,13 +463,54 @@ def test_dry_run_skips_auth_and_influx_client(
 
     monkeypatch.setattr(influxdb_client, "InfluxDBClient", fail_influx_client)
 
-    exit_code, _namespace = run_script(
+    exit_code, namespace = run_script(
         monkeypatch,
         ["--settings", str(settings_path), "--once", "--dry-run"],
     )
 
+    output = capsys.readouterr().out
     assert exit_code == 0
-    assert "dry-run record, not uploaded:" in capsys.readouterr().out
+    assert "InfluxDB upload = disabled (dry-run)." in output
+    assert "Local logging = disabled (dry-run)." in output
+    assert "dry-run record, not uploaded:" in output
+    assert namespace["INFLUXDB_UPLOAD_ENABLED"] is False
+    assert namespace["LOCAL_LOGGING_ENABLED"] is False
+    assert not (tmp_path / "logs").exists()
+    assert client.connect_count == 1
+    assert client.close_count == 1
+
+
+def test_disabled_upload_skips_auth_and_influx_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Acquire without credentials or upload when its setting is false."""
+
+    settings_path = write_settings(tmp_path, enable_influxdb_upload=False)
+    monkeypatch.chdir(tmp_path)
+    client = FakeClient([sample()])
+    use_fake_source(monkeypatch, client)
+
+    def fail_influx_client(**_options: object) -> object:
+        """Fail if disabled upload constructs an InfluxDB client."""
+
+        raise AssertionError("disabled upload constructed InfluxDB")
+
+    monkeypatch.setattr(influxdb_client, "InfluxDBClient", fail_influx_client)
+
+    exit_code, namespace = run_script(
+        monkeypatch,
+        ["--settings", str(settings_path), "--once"],
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert "InfluxDB upload = disabled." in output
+    assert "Local logging = disabled." in output
+    assert "upload disabled record, not uploaded:" in output
+    assert namespace["INFLUXDB_UPLOAD_ENABLED"] is False
+    assert namespace["LOCAL_LOGGING_ENABLED"] is False
     assert client.connect_count == 1
     assert client.close_count == 1
 
@@ -655,18 +705,22 @@ def test_local_log_tees_stdout_and_stderr_to_separate_files(
 ) -> None:
     """Keep terminal output while appending each stream to its own local file."""
 
-    settings_path = write_settings(tmp_path)
+    settings_path = write_settings(
+        tmp_path,
+        enable_influxdb_upload=False,
+        enable_local_logging=True,
+    )
     monkeypatch.chdir(tmp_path)
     use_fake_source(monkeypatch, FakeClient([TimeoutError("first"), sample()]))
 
     exit_code, _namespace = run_script(
         monkeypatch,
-        ["--settings", str(settings_path), "--once", "--dry-run", "--local-log"],
+        ["--settings", str(settings_path), "--once"],
     )
     use_fake_source(monkeypatch, FakeClient([sample()]))
     second_exit_code, _namespace = run_script(
         monkeypatch,
-        ["--settings", str(settings_path), "--once", "--dry-run", "--local-log"],
+        ["--settings", str(settings_path), "--once"],
     )
 
     captured = capsys.readouterr()
@@ -679,12 +733,14 @@ def test_local_log_tees_stdout_and_stderr_to_separate_files(
 
     assert exit_code == 0
     assert second_exit_code == 0
-    assert "dry-run record, not uploaded:" in captured.out
-    assert stdout_log.count("dry-run record, not uploaded:") == 2
+    assert "InfluxDB upload = disabled." in captured.out
+    assert "Local logging = enabled." in captured.out
+    assert "upload disabled record, not uploaded:" in captured.out
+    assert stdout_log.count("upload disabled record, not uploaded:") == 2
     assert "WARNING Source read failed" in captured.err
     assert "WARNING Source read failed" in stderr_log
     assert "WARNING Source read failed" not in stdout_log
-    assert "dry-run record, not uploaded:" not in stderr_log
+    assert "upload disabled record, not uploaded:" not in stderr_log
 
 
 def test_naive_timestamp_fails_one_shot_and_cleans_up(

@@ -31,11 +31,6 @@ PARSER = argparse.ArgumentParser(description="Relay Pfeiffer HiCube Neo to Influ
 PARSER.add_argument("--settings", type=Path, default=Path("settings.toml"))
 PARSER.add_argument("--once", action="store_true")
 PARSER.add_argument("--dry-run", action="store_true")
-PARSER.add_argument(
-    "--local-log",
-    action="store_true",
-    help="also append stdout and stderr to separate files under ./logs",
-)
 ARGS = PARSER.parse_args()
 
 SETTINGS_PATH = ARGS.settings.expanduser().resolve()
@@ -46,6 +41,8 @@ INTERVAL_s = SETTINGS["interval_s"]
 HOST = SETTINGS["host"]
 PORT = SETTINGS.get("port", OPC_UA_PORT)
 TIMEOUT_s = SETTINGS["timeout_s"]
+INFLUXDB_UPLOAD_ENABLED = SETTINGS["enable_influxdb_upload"] and not ARGS.dry_run
+LOCAL_LOGGING_ENABLED = SETTINGS["enable_local_logging"] and not ARGS.dry_run
 # <<< load & parse config files <<<
 
 # <<<<< app configuration <<<<<
@@ -53,7 +50,7 @@ TIMEOUT_s = SETTINGS["timeout_s"]
 
 # >>> load IMAQ secret >>>
 AUTH = None
-if not ARGS.dry_run:
+if INFLUXDB_UPLOAD_ENABLED:
     with open("imaq-secret/auth.toml", "rb") as f:
         AUTH = tomllib.load(f)
 # <<< load IMAQ secret <<<
@@ -85,7 +82,7 @@ HICUBE_NEO_CLIENT = HiCubeNeoClient(
 
 
 LOCAL_LOG_CAPTURE = None
-if ARGS.local_log:
+if LOCAL_LOGGING_ENABLED:
     LOCAL_LOG_CAPTURE = LocalLogCapture(Path("logs"), "hicube-neo-to-influxdb")
 
 print()
@@ -97,7 +94,13 @@ print(
 )
 print(f"HiCube Neo = {HOST}:{PORT}.")
 print(f"Settings file = {SETTINGS_PATH}.")
-print(f"InfluxDB upload = {'disabled (dry-run)' if ARGS.dry_run else 'enabled'}.")
+influxdb_upload_status = "enabled" if INFLUXDB_UPLOAD_ENABLED else "disabled"
+local_logging_status = "enabled" if LOCAL_LOGGING_ENABLED else "disabled"
+if ARGS.dry_run:
+    influxdb_upload_status += " (dry-run)"
+    local_logging_status += " (dry-run)"
+print(f"InfluxDB upload = {influxdb_upload_status}.")
+print(f"Local logging = {local_logging_status}.")
 if LOCAL_LOG_CAPTURE is not None:
     print(f"Local stdout log = {LOCAL_LOG_CAPTURE.stdout_path}.")
     print(f"Local stderr log = {LOCAL_LOG_CAPTURE.stderr_path}.")
@@ -195,9 +198,7 @@ try:
 
             # <<<<< query readings <<<<<
 
-            if ARGS.dry_run:
-                log(msg_il + f"dry-run record, not uploaded: {influxdb_record!r}")
-            else:
+            if INFLUXDB_UPLOAD_ENABLED:
                 INFLUXDB_WRITE_API.write(
                     bucket=INFLUXDB_BUCKET,
                     org=INFLUXDB_ORG,
@@ -212,6 +213,9 @@ try:
                     + f"P2 Error Code={fields.get('P2 Error Code', 'unavailable')}, "
                     + "and more."
                 )
+            else:
+                reason = "dry-run" if ARGS.dry_run else "upload disabled"
+                log(msg_il + f"{reason} record, not uploaded: {influxdb_record!r}")
         except Exception as ex:
             # A one-shot command has no later cycle in which to recover.
             if ARGS.once:

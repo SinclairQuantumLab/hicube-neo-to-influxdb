@@ -667,3 +667,40 @@ Current offline checks:
 
 No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
 inspection, Supervisor action, or service activation was performed.
+
+## 2026-09-01 settings-controlled upload and local logging correction
+
+The previous `--local-log` CLI design was corrected at the user's direction.
+`settings.toml` now independently requires `enable_local_logging` and
+`enable_influxdb_upload`. The local setting uses the user's clearer
+source-specific name instead of Pico TC-08's shorter `enable_logging`, without
+copying Pico's measurement-log implementation. The direct relay reads both
+trusted boolean values without a configuration layer. `--dry-run` overrides
+both to false, so it does not load credentials, construct an InfluxDB client,
+upload, create `logs/`, or append either local stream file.
+
+With dry-run off, disabled upload still acquires and reports snapshots without
+opening credentials. Enabled local logging tees terminal output to the separate
+append-only stdout/stderr files added in the preceding change. The distributed
+template defaults upload on and local logging off to preserve the relay's prior
+default behavior; the ignored deployment settings file was migrated to the same
+two explicit values without changing its source address or timing values.
+
+Current offline checks:
+
+- `uv --cache-dir .uv-cache run --no-sync pytest -q`: **83 passed**. The
+  whole-script suite covers the setting combinations, dry-run precedence,
+  credential isolation, separated tee output, append behavior, and cleanup.
+- `uv --cache-dir .uv-cache run --no-sync ruff check . --exclude imaq-secret`:
+  **all checks passed**.
+- The ignored deployment `settings.toml` parsed with only the allowed keys and
+  both new values as TOML booleans. `main.py --help` exposes only `--settings`,
+  `--once`, and `--dry-run`; the rejected `--local-log` option is absent.
+- `git diff --check`: passed.
+- The canonical skill package contains no strict-audit executable, so that
+  requested check was unavailable.
+- No InfluxDB schema, timestamp, source protocol, retry, or deployment behavior
+  changed.
+
+No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
+inspection, Supervisor action, or service activation was performed.

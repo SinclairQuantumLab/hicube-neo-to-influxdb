@@ -57,10 +57,11 @@ explicitly authorizes that external action after reviewing a current dry-run.
   human-readable InfluxDB names only in `main.py`. The historical importer may
   repeat only the exact existing pressure mapping required to construct its
   sparse compatible points; `main.py` remains the schema authority.
-- Keep `settings.toml` limited to `host`, optional `port`, `interval_s`, and
-  `timeout_s`. `host` accepts a hostname or IP literal without a scheme or
-  embedded port; omitted ports use 4840. The measurement, recovery policy, and
-  credential path are deliberate application constants.
+- Keep `settings.toml` limited to `host`, optional `port`, `interval_s`,
+  `timeout_s`, `enable_local_logging`, and `enable_influxdb_upload`. `host`
+  accepts a hostname or IP literal without a scheme or embedded port; omitted
+  ports use 4840. The measurement, recovery policy, and credential path are
+  deliberate application constants.
 - Read the trusted local settings directly. Do not add redundant input parsing,
   validation frameworks, or settings classes to `main.py`.
 - Preserve measurement, tag, field, timestamp, and CLI compatibility unless a
@@ -68,10 +69,11 @@ explicitly authorizes that external action after reviewing a current dry-run.
 - One unresolved source failure receives one reconnect and retry. Lifetime
   failures do not reset after success and raise at the configured threshold.
 - Multi-device mode is false. One batch read becomes one station-wide point.
-- `main.py --local-log` optionally tees stdout and stderr to separate ignored
-  files under `logs/` while preserving terminal output. It is not a separate
-  measurement-data logger; Supervisor still owns and rotates service logs.
-  Protocol notes are enabled.
+- `enable_local_logging` and `enable_influxdb_upload` independently control the
+  separate ignored stdout/stderr files under `logs/` and upload. `--dry-run`
+  bypasses both even when their settings are true. Local logging preserves
+  terminal output and is not a separate measurement-data logger; Supervisor
+  still owns and rotates service logs. Protocol notes are enabled.
 - Do not add unverified P1/P2 semantic roles, P1C1 configuration values, or the
   uncharacterized `P1_STATUS`/`P2_STATUS` nodes to the schema.
 - Keep `README.md` as a self-contained operator manual. Reconcile every CLI,

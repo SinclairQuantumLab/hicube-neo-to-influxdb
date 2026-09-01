@@ -8,7 +8,7 @@ read-only: the app reads Values but never writes a Value or calls a Method.
 
 - A powered HiCube Neo with its PVViewer OPC UA server enabled and reachable
 - Git, Python 3.11 or newer, and [`uv`](https://docs.astral.sh/uv/)
-- Access to the private `imaq-secret` repository for InfluxDB uploads
+- Access to the private `imaq-secret` repository when InfluxDB upload is enabled
 
 ## Installation
 
@@ -41,10 +41,13 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     cp settings.toml.template settings.toml
     ```
 
-    Keep this file limited to `host`, optional `port`, `interval_s`, and
-    `timeout_s`. `host` is a hostname or IP literal without `opc.tcp://` or an
-    embedded port; omitted `port` uses 4840. `interval_s` sets the time between
-    polling-cycle starts, while `timeout_s` bounds one connection or request.
+    Keep this file limited to `host`, optional `port`, `interval_s`,
+    `timeout_s`, `enable_local_logging`, and `enable_influxdb_upload`. The two
+    boolean settings independently control local stdout/stderr log files and
+    InfluxDB upload. `host` is a hostname or IP literal without `opc.tcp://` or
+    an embedded port; omitted `port` uses 4840. `interval_s` sets the time
+    between polling-cycle starts, while `timeout_s` bounds one connection or
+    request.
 
     If the address is unknown, scan only an explicit CIDR with
     `query_device.py`:
@@ -66,15 +69,15 @@ read-only: the app reads Values but never writes a Value or calls a Method.
 
 ## Usage
 
-1. Read and print one real snapshot without loading InfluxDB credentials or
-   uploading data:
+1. Read and print one real snapshot without loading InfluxDB credentials,
+   uploading data, or writing local log files:
 
     ```bash
     uv run python main.py --settings settings.toml --once --dry-run
     ```
 
-2. After reviewing the dry-run record and receiving separate explicit
-   authorization, upload one snapshot:
+2. Set `enable_influxdb_upload = true`. After reviewing the dry-run record and
+   receiving separate explicit authorization, upload one snapshot:
 
     ```bash
     uv run python main.py --settings settings.toml --once
@@ -89,14 +92,12 @@ read-only: the app reads Values but never writes a Value or calls a Method.
     uv run python main.py --settings settings.toml
     ```
 
-Add `--local-log` to any relay command to keep local copies while retaining the
-terminal output. The app appends stdout to
-`logs/hicube-neo-to-influxdb_out.log` and stderr to
-`logs/hicube-neo-to-influxdb_err.log`:
-
-```bash
-uv run python main.py --settings settings.toml --local-log
-```
+With `enable_local_logging = true`, the app retains terminal output while
+appending stdout to `logs/hicube-neo-to-influxdb_out.log` and stderr to
+`logs/hicube-neo-to-influxdb_err.log`. `--dry-run` overrides both boolean
+settings: it neither uploads nor writes local log files. With
+`enable_influxdb_upload = false` outside dry-run, the relay still reads and
+reports snapshots but does not load credentials or contact InfluxDB.
 
 The first polling cycle starts immediately. `interval_s` controls the time
 between cycle starts, while `timeout_s` limits one OPC UA connection or request.
@@ -108,9 +109,9 @@ counter.
 Stop a foreground process with `Ctrl+C`. The relay closes its OPC UA and
 InfluxDB clients during normal shutdown and signal handling. The supplied
 Supervisor configurations already capture and rotate stdout and stderr
-separately, so `--local-log` is mainly useful for direct runs. After each
-successful upload, stdout shows G1 pressure plus the P1/P2 speeds and error
-codes.
+separately. Set `enable_local_logging = false` when those service logs are
+sufficient. After each successful upload, stdout shows G1 pressure plus the
+P1/P2 speeds and error codes.
 
 ## Data written to InfluxDB
 
@@ -158,8 +159,8 @@ serial number.
 - If discovery finds no verified candidate, confirm the device and PVViewer OPC
   UA server are on, the network reaches the device, and the selected port is
   allowed.
-- If settings loading fails, keep `settings.toml` limited to `host`, optional
-  `port`, `interval_s`, and `timeout_s`, following `settings.toml.template`.
+- If settings loading fails, keep `settings.toml` to the values shown in
+  `settings.toml.template`.
 - If reads time out, increase `timeout_s`; changing `interval_s` does not change
   request timeouts.
 - If uploads fail, verify the private InfluxDB configuration and return to

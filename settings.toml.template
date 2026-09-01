@@ -8,3 +8,14 @@ interval_s = 1
 
 # OPC UA connection and request timeout in seconds.
 timeout_s = 1
+
+# >>> local/InfluxDB logging >>>
+# `--dry-run` option will bypass the loggings
+
+# log stdout and stderr savings under ./logs.
+enable_local_logging = false
+
+# InfluxDB push
+enable_influxdb_upload = true
+
+# <<< local/InfluxDB logging <<<
