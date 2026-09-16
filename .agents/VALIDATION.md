@@ -704,3 +704,21 @@ Current offline checks:
 
 No live HiCube read, OPC UA network scan, InfluxDB upload/query, credential
 inspection, Supervisor action, or service activation was performed.
+
+
+## 2026-09-16 standard signal shutdown
+
+The user authorized replacing synchronous signal-handler `threading.Event`
+coordination with `signal.default_int_handler` for SIGINT and SIGTERM.
+Both now interrupt reads, uploads, and `time.sleep` through `KeyboardInterrupt`,
+run existing `finally` cleanup, and exit 130 without polling retries. Source
+protocols, schema, normal scheduling, and ordinary failure policies are unchanged.
+
+- `uv run --no-sync python -m pytest -q`: 89 passed.
+- Six new cases invoke the registered handler during acquisition, upload, and
+  sleep for each signal; they verify cleanup and absence of source retry.
+- Ruff and Git whitespace checks passed.
+- Tests use synthetic source and InfluxDB boundaries. No live device connection,
+  upload, startup wrapper, service restart, or deployed configuration change was
+  performed for this task. Windows service signal delivery is not qualified by
+  these in-process handler tests.
